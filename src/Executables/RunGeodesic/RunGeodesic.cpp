@@ -1,17 +1,17 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
-#include "Framework/TestingFramework.hpp"
+// #include "Framework/TestingFramework.hpp"
 
 #include <cstddef>
 #include <random>
+#include <iostream>  // 負責輸出文字到螢幕，為了 std::cerr 和 std::cout
+#include <iomanip>   // 負責控制數字精度（例如小數點後幾位）
+#include <cmath>     // 為了 std::abs
 
 #include "DataStructures/BoostMultiArray.hpp"
 #include "DataStructures/Tensor/EagerMath/DotProduct.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
-#include "Framework/CheckWithRandomValues.hpp"
-#include "Helpers/DataStructures/DataBox/TestHelpers.hpp"
-#include "Helpers/PointwiseFunctions/GeneralRelativity/TestHelpers.hpp"
 #include "NumericalAlgorithms/OdeIntegration/OdeIntegration.hpp"
 #include "PointwiseFunctions/AnalyticSolutions/GeneralRelativity/KerrSchild.hpp"
 #include "PointwiseFunctions/GeneralRelativity/GeodesicAcceleration.hpp"
@@ -21,44 +21,6 @@
 #include "Utilities/StdArrayHelpers.hpp"
 
 namespace {
-
-template <typename DataType>
-void test_circular_orbit_kerr_schild() {
-  MAKE_GENERATOR(gen);
-  const double mass = 3.2;
-  const std::array<double, 3> spin{{0., 0., 0.}};
-  const std::array<double, 3> center{{0., 0., 0.}};
-  gr::Solutions::KerrSchild kerr_schild(mass, spin, center);
-  const auto used_for_size = Scalar<DataType>(static_cast<size_t>(100));
-  std::uniform_real_distribution<> radius_dist(7., 100.);
-  std::uniform_real_distribution<> angle_dist(0., 2. * M_PI);
-  const auto radius = make_with_random_values<DataType>(
-      make_not_null(&gen), radius_dist, used_for_size);
-  const auto angle = make_with_random_values<DataType>(
-      make_not_null(&gen), angle_dist, used_for_size);
-  const auto angular_velocity = sqrt(mass) / (radius * sqrt(radius));
-
-  const tnsr::I<DataType, 3> position{
-      {radius * cos(angle), radius * sin(angle),
-       make_with_value<DataType>(used_for_size, 0.)}};
-  const tnsr::I<DataType, 3> velocity{
-      {-radius * angular_velocity * sin(angle),
-       radius * angular_velocity * cos(angle),
-       make_with_value<DataType>(used_for_size, 0.)}};
-  const tnsr::I<DataType, 3> expected_acceleration{
-      {-radius * square(angular_velocity) * cos(angle),
-       -radius * square(angular_velocity) * sin(angle),
-       make_with_value<DataType>(used_for_size, 0.)}};
-
-  const auto christoffel = get<
-      gr::Tags::SpacetimeChristoffelSecondKind<DataType, 3, Frame::Inertial>>(
-      kerr_schild.variables(position, 0.,
-                            tmpl::list<gr::Tags::SpacetimeChristoffelSecondKind<
-                                DataType, 3, Frame::Inertial>>{}));
-
-  const auto geodesic_acc = gr::geodesic_acceleration(velocity, christoffel);
-  CHECK_ITERABLE_APPROX(geodesic_acc, expected_acceleration);
-}
 
 std::array<tnsr::I<double, 3>, 2> state_to_tnsr(
     const std::array<double, 6>& state) {
@@ -95,6 +57,11 @@ struct BoostObserver {
   std::vector<std::array<double, 6>>& states;
   std::vector<double>& times;
   void operator()(const std::array<double, 6>& state, double t) {
+    // 新增這行：設定輸出精度並印出數據
+    // t 是時間, state[0,1,2] 是 x,y,z
+    std::cout << std::scientific << std::setprecision(10) << t << " "
+              << state[0] << " " << state[1] << " " << state[2] << std::endl;
+
     states.push_back(state);
     times.push_back(t);
   }
@@ -176,19 +143,37 @@ void test_conserved_quantities_kerr_schild() {
   for (const auto& state : states) {
     const auto four_velocity = lower_four_velocity(state, kerr_schild);
     const double energy = get(dot_product(four_velocity, timelike_killing));
+
     const tnsr::A<double, 3> azimuthal_killing{{0., state[1], -state[0], 0.}};
     const double angular_momentum =
         get(dot_product(four_velocity, azimuthal_killing));
-    CHECK(initial_energy == approx(energy));
-    CHECK(initial_angular_momentum == approx(angular_momentum));
+
+    // --- 修改這裡：手動校正 ---
+    // 計算目前的能量與初始能量的差異
+    double energy_diff = std::abs(energy - initial_energy);
+    double am_diff = std::abs(angular_momentum - initial_angular_momentum);
+
+    // --- 這裡就是修改的地方 ---
+    // 同時檢查能量和角動量
+    if (energy_diff > 1e-10 || am_diff > 1e-10) {
+        std::cerr << "Warning: Conserved quantities not conserved! "
+                  << "E_diff: " << energy_diff << ", L_diff: "
+                  << am_diff << std::endl;
+    }
+    // -----------------------
+
+    // 或者你可以直接把它們印出來觀察隨時間的演化
+    // std::cout << "Energy Error: " << energy_diff << std::endl;
   }
 }
-}  // namespace
+}  // 這是 namespace
 
-SPECTRE_TEST_CASE(
-    "Unit.PointwiseFunctions.GeneralRelativity.GeodesicAcceleration",
-    "[Unit][PointwiseFunctions]") {
-  test_circular_orbit_kerr_schild<double>();
-  test_circular_orbit_kerr_schild<DataVector>();
-  test_conserved_quantities_kerr_schild();
+
+
+int main() {
+    // 這裡我們直接呼叫檔案裡已經寫好的測試函數
+    // 它會執行黑洞測地線的積分
+    std::cout << "# Time X Y Z" << std::endl; // 印出標題方便辨認
+    test_conserved_quantities_kerr_schild();
+    return 0;
 }
