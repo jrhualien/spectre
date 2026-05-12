@@ -8,6 +8,13 @@
 #include <iostream>  // 負責輸出文字到螢幕，為了 std::cerr 和 std::cout
 #include <iomanip>   // 負責控制數字精度（例如小數點後幾位）
 #include <cmath>     // 為了 std::abs
+#include "IO/H5/File.hpp"
+#include "IO/H5/Dat.hpp"
+#include "IO/H5/AccessType.hpp"
+#include "Informer/InfoFromBuild.hpp"
+#include "Options/Options.hpp"
+#include "Options/ParseOptions.hpp"
+#include "Parallel/Printf/Printf.hpp"
 
 #include "DataStructures/BoostMultiArray.hpp"
 #include "DataStructures/Tensor/EagerMath/DotProduct.hpp"
@@ -103,19 +110,24 @@ void test_conserved_quantities_kerr_schild() {
   const std::array<double, 3> center{{0., 0., 0.}};
   gr::Solutions::KerrSchild kerr_schild(mass, spin, center);
 
-  const double t_max = 1000.0;
+  const double t_max = 10000.0;
 
   // corresponds to a strongly perturbed circular orbit
   std::array<double, 6> initial_state = {
-      10., 1.0, 0.8, 0.1, 1. / sqrt(10.) * 1.2, 0.3};
+    30.0, 0.0, 0.0,  // Position [x, y, z]
+    0.0,  0.195, 0.0  // Velocity [vx, vy, vz]
+  };
 
   std::vector<std::array<double, 6>> states{};
   std::vector<double> times{};
   BoostObserver observer{states, times};
+
+  // 這段 if 是專門為了 GCC 13 版本設計的，因為 Boost 和 GCC 13 確實不對盤
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ == 13
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wuninitialized"
 #endif
+  // 執行積分
   boost::numeric::odeint::integrate_adaptive(
       boost::numeric::odeint::make_controlled(
           1e-15, 1e-15,
@@ -127,6 +139,18 @@ void test_conserved_quantities_kerr_schild() {
 #pragma GCC diagnostic pop
 #endif
 
+  // --- H5 初始化 ---
+  const std::string h5_filename = "GeodesicAnalysis.h5";
+  // 建立檔案 (使用 ReadWrite)，SpECTRE 的 H5File 是一個 模板類別（Template Class）
+  h5::H5File<h5::AccessType::ReadWrite> h5_file(h5_filename);
+  // 定義資料表頭 (Legend)
+  std::vector<std::string> legend{
+      "Time", "X", "Y", "Z", "Energy", "AngularMomentum", "EnergyDiff",
+      "AngularMomentumDiff"};
+  // 在 H5 內建立一個資料表
+  auto& dat_group = h5_file.insert<h5::Dat>("/Trajectory", legend);
+
+  // 計算初始守恆量
   const auto initial_four_velocity =
       lower_four_velocity(initial_state, kerr_schild);
 
@@ -140,7 +164,12 @@ void test_conserved_quantities_kerr_schild() {
   const double initial_angular_momentum =
       get(dot_product(initial_four_velocity, azimuthal_killing_initial));
 
-  for (const auto& state : states) {
+  // --- 遍歷結果並寫入 ---
+  for (size_t i = 0; i < states.size(); ++i){
+    // 透過索引 i 取得當下的狀態與時間
+    const auto& state = states[i];
+    const double current_time = times[i];
+
     const auto four_velocity = lower_four_velocity(state, kerr_schild);
     const double energy = get(dot_product(four_velocity, timelike_killing));
 
@@ -148,14 +177,26 @@ void test_conserved_quantities_kerr_schild() {
     const double angular_momentum =
         get(dot_product(four_velocity, azimuthal_killing));
 
-    // --- 修改這裡：手動校正 ---
     // 計算目前的能量與初始能量的差異
     double energy_diff = std::abs(energy - initial_energy);
     double am_diff = std::abs(angular_momentum - initial_angular_momentum);
 
-    // --- 這裡就是修改的地方 ---
-    // 同時檢查能量和角動量
+    // 準備這一行的數據
+    std::vector<double> row_data{
+        current_time,
+        state[0], state[1], state[2], // X, Y, Z
+        energy,
+        angular_momentum,
+        energy_diff,
+        am_diff
+    };
+
+    // 寫入 H5 檔案
+    dat_group.append(row_data);
+
+    // 同時檢查能量和角動量（原有的終端機警告邏輯，保留以便即時監控）
     if (energy_diff > 1e-10 || am_diff > 1e-10) {
+        // 這裡可以選擇印出，或者保持安靜讓 H5 記錄就好
         std::cerr << "Warning: Conserved quantities not conserved! "
                   << "E_diff: " << energy_diff << ", L_diff: "
                   << am_diff << std::endl;
@@ -170,10 +211,55 @@ void test_conserved_quantities_kerr_schild() {
 
 
 
-int main() {
-    // 這裡我們直接呼叫檔案裡已經寫好的測試函數
-    // 它會執行黑洞測地線的積分
-    std::cout << "# Time X Y Z" << std::endl; // 印出標題方便辨認
-    test_conserved_quantities_kerr_schild();
+// int main(int argc, char** argv) {
+//     // 1. 初始化並解析命令行參數
+//     // 這會攔截 --help，如果使用者輸入 --help，程式會印出說明並直接退出
+//     try {
+//       // // 法一，讀取 YAML 檔
+//       // Options::Parser<tmpl::list<YourOptionList>> options(
+//       //     "RunGeodesic: Integrates a geodesic in Kerr-Schild spacetime.");
+
+//       // 法二，使用 tmpl::list<> (空列表) 代表不從 YAML 讀取任何自定義參數
+//       // 這樣 options.parse_file_or_help 依然會幫你攔截 --help
+//       Options::Parser<tmpl::list<>> options(
+//           "RunGeodesic: Integrates a geodesic in Kerr-Schild spacetime.");
+
+//       // 如果沒有輸入 --help，程式會繼續執行
+//       options.parse_file_or_help(argc, argv);
+//     } catch (const std::exception& e) {
+//       // 如果發生解析錯誤（雖然現在是空的），印出錯誤
+//       printf("Error during option parsing: %s\n", e.what());
+//       return 1;
+//     }
+
+//     // 2. 之後才開始你的物理計算邏輯
+//     // 這裡我們直接呼叫檔案裡已經寫好的測試函數
+//     // 它會執行黑洞測地線的積分
+//     std::cout << "# Time X Y Z" << std::endl; // 印出標題方便辨認
+//     test_conserved_quantities_kerr_schild();
+//     return 0;
+// }
+
+int main(int argc, char** argv) {
+    // 簡單的 Help 檢查
+    if (argc >= 2 &&
+        (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
+        std::cout << "RunGeodesic: Integrates a geodesic in "
+                     "Kerr-Schild spacetime.\n";
+        std::cout << "Usage: ./RunGeodesic\n";
+        return 0;
+    }
+
+    std::cout << "# Starting Physics Logic Test..." << std::endl;
+    std::cout << "# Results will be saved to GeodesicAnalysis.h5" << std::endl;
+
+    try {
+        test_conserved_quantities_kerr_schild();
+    } catch (const std::exception& e) {
+        std::cerr << "Fatal Error during simulation: " << e.what() << std::endl;
+        return 1;
+    }
+
+    std::cout << "# Simulation completed successfully." << std::endl;
     return 0;
 }

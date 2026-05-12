@@ -27,6 +27,10 @@ target_link_libraries(
   CurvedScalarWave
 
   # --- 2. 基礎設施 (範例中 LIBS_TO_LINK 的部分) ---
+  IO
+  H5
+  Informer
+  Parallel
   Options
   Serialization
   Utilities
@@ -35,8 +39,10 @@ target_link_libraries(
 
   # --- 3. 數值與座標 (你代碼中需要的) ---
   CoordinateMaps
+  DataStructures
   Domain
   DomainCreators
   OdeIntegration
   Spectral
+  MathFunctions
 )
