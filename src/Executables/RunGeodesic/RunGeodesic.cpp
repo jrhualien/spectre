@@ -35,7 +35,7 @@ std::array<tnsr::I<double, 3>, 2> state_to_tnsr(
   tnsr::I<double, 3> vel_tensor{{state[3], state[4], state[5]}};
   return {std::move(pos_tensor), std::move(vel_tensor)};
 }
-
+// -------------------------------------------------
 // struct with interface conforming to a `System` as used in
 // boost::numeric::odeint
 struct BoostGeodesicIntegrator {
@@ -50,6 +50,7 @@ struct BoostGeodesicIntegrator {
             position, 0.,
             tmpl::list<gr::Tags::SpacetimeChristoffelSecondKind<
                 double, 3, Frame::Inertial>>{}));
+      // EOM
     const auto geodesic_acc = gr::geodesic_acceleration(velocity, christoffel);
     for (size_t i = 0; i < 3; ++i) {
       gsl::at(derivative_of_state, i) = state.at(i + 3);
@@ -57,7 +58,7 @@ struct BoostGeodesicIntegrator {
     }
   }
 };
-
+// -------------------------------------------------
 // struct with interface conforming to an `Observer` as used in
 // boost::numeric::odeint
 struct BoostObserver {
@@ -74,6 +75,7 @@ struct BoostObserver {
   }
 };
 
+// -------------------------------------------------
 tnsr::a<double, 3> lower_four_velocity(
     const std::array<double, 6>& state,
     const gr::Solutions::KerrSchild& kerr_schild) {
@@ -102,20 +104,21 @@ tnsr::a<double, 3> lower_four_velocity(
   return tenex::evaluate<ti::a>(spacetime_metric(ti::a, ti::b) * u(ti::B));
 }
 
+// -------------------------------------------------
 // checks that the conserved quantities due to the spacetime symmetries i.e.
 // Killing vectors are conserved during geodesic evolution
 void test_conserved_quantities_kerr_schild() {
-  const double mass = 1.3;
-  const std::array<double, 3> spin{{0., 0., 0.3}};
+  const double mass = 1.0;
+  const std::array<double, 3> spin{{0., 0., 0.4}};
   const std::array<double, 3> center{{0., 0., 0.}};
   gr::Solutions::KerrSchild kerr_schild(mass, spin, center);
 
   const double t_max = 10000.0;
 
-  // corresponds to a strongly perturbed circular orbit
+  // corresponds to a strongly perturbed circular orbit   // 初始值設定
   std::array<double, 6> initial_state = {
-    30.0, 0.0, 0.0,  // Position [x, y, z]
-    0.0,  0.195, 0.0  // Velocity [vx, vy, vz]
+    20.0, 0.0, 0.0,  // Position [x, y, z]
+    0.0,  0.25, 0.08  // Velocity [vx, vy, vz]
   };
 
   std::vector<std::array<double, 6>> states{};
@@ -150,6 +153,7 @@ void test_conserved_quantities_kerr_schild() {
   // 在 H5 內建立一個資料表
   auto& dat_group = h5_file.insert<h5::Dat>("/Trajectory", legend);
 
+  // -------------------------------------------------
   // 計算初始守恆量
   const auto initial_four_velocity =
       lower_four_velocity(initial_state, kerr_schild);
@@ -163,7 +167,7 @@ void test_conserved_quantities_kerr_schild() {
       get(dot_product(initial_four_velocity, timelike_killing));
   const double initial_angular_momentum =
       get(dot_product(initial_four_velocity, azimuthal_killing_initial));
-
+  // -------------------------------------------------
   // --- 遍歷結果並寫入 ---
   for (size_t i = 0; i < states.size(); ++i){
     // 透過索引 i 取得當下的狀態與時間
@@ -209,7 +213,7 @@ void test_conserved_quantities_kerr_schild() {
 }
 }  // 這是 namespace
 
-
+// -------------------------------------------------
 
 // int main(int argc, char** argv) {
 //     // 1. 初始化並解析命令行參數
