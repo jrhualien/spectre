@@ -1,0 +1,375 @@
+// Distributed under the MIT License.
+// See LICENSE.txt for details.
+
+#include <cstddef>
+#include <cmath>
+#include <iostream>
+#include <vector>
+#include <functional>
+
+// SpECTRE 核心與張量基礎設施
+#include "DataStructures/Tensor/Tensor.hpp"
+#include "DataStructures/Tensor/TypeAliases.hpp"
+#include "Utilities/Gsl.hpp"
+#include "Utilities/MakeWithValue.hpp"
+#include "Utilities/TMPL.hpp"
+
+// 引入通用相對論標籤 (Tags)
+#include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
+// 時空幾何解析解（Kerr-Schild 黑洞）
+#include "PointwiseFunctions/AnalyticSolutions/GeneralRelativity/KerrSchild.hpp"
+
+// 你編編譯成功的零測地線 RHS 方程
+#include "PointwiseFunctions/GeneralRelativity/NullGeodesic.hpp"
+
+using DataType = double;
+constexpr size_t Dim = 3;
+using FrameType = Frame::Inertial;
+
+// ============================================================================
+// 1. 資料結構與輔助函式
+// ============================================================================
+
+struct PhotonState {
+    tnsr::I<DataType, Dim, FrameType> x;
+    tnsr::i<DataType, Dim, FrameType> pi;
+};
+
+void update_state(PhotonState& state, const PhotonState& base, double factor,
+                  const tnsr::I<DataType, Dim, FrameType>& dt_x,
+                  const tnsr::i<DataType, Dim, FrameType>& dt_pi) {
+    for (size_t i = 0; i < Dim; ++i) {
+        state.x[i] = base.x[i] + factor * dt_x[i];
+        state.pi[i] = base.pi[i] + factor * dt_pi[i];
+    }
+}
+
+// ============================================================================
+// 2. 核心 RK4 時間積分器
+// ============================================================================
+void evolve_photon_rk4(
+    double start_time,
+    double end_time,
+    double dt,
+    PhotonState init_state,
+    double r_plus,
+    double a,
+    const std::function<void(
+        const tnsr::I<DataType, Dim, FrameType>&,
+        Scalar<DataType>*,
+        tnsr::i<DataType, Dim, FrameType>*,
+        tnsr::I<DataType, Dim, FrameType>*,
+        tnsr::iJ<DataType, Dim, FrameType>*,
+        tnsr::II<DataType, Dim, FrameType>*,
+        tnsr::ijj<DataType, Dim, FrameType>*,
+        tnsr::ii<DataType, Dim, FrameType>*
+    )>& get_geometry_at_x)
+{
+    double t = start_time;
+    PhotonState current_state = init_state;
+
+    PhotonState k1_deriv, k2_deriv, k3_deriv, k4_deriv;
+    PhotonState temp_state;
+
+    Scalar<DataType> current_p0{0.0};
+    Scalar<DataType> current_dt_lnp0{0.0};
+
+    Scalar<DataType> lapse;
+    tnsr::i<DataType, Dim, FrameType> deriv_lapse;
+    tnsr::I<DataType, Dim, FrameType> shift;
+    tnsr::iJ<DataType, Dim, FrameType> deriv_shift;
+    tnsr::II<DataType, Dim, FrameType> inv_spatial_metric;
+    tnsr::ijj<DataType, Dim, FrameType> deriv_spatial_metric;
+    tnsr::ii<DataType, Dim, FrameType> extrinsic_curvature;
+
+    std::cout << "=========================================================\n";
+    std::cout << " 開始純 C++ 零測地線 RK4 軌跡積分演化 \n";
+    std::cout << "=========================================================\n";
+
+    std::cout.setf(std::ios::fixed);
+    std::cout.precision(6);
+
+    while (t < end_time) {
+        if (t + dt > end_time) {
+            dt = end_time - t;
+        }
+
+        // ---------------------------------------------------------------------
+        // 核心幾何安全判定：計算光子在 Kerr-Schild 座標下的實際 r 值
+        // ---------------------------------------------------------------------
+        double x_coord = current_state.x[0];
+        double y_coord = current_state.x[1];
+        double z_coord = current_state.x[2];
+
+        double R_sq = x_coord * x_coord + y_coord * y_coord + z_coord * z_coord;
+        double a_sq = a * a;
+
+        double intermediate_val = R_sq - a_sq;
+        double current_r_sq = 0.5 * (intermediate_val +
+                std::sqrt(intermediate_val * intermediate_val
+                + 4.0 * a_sq * z_coord * z_coord));
+        double current_r = std::sqrt(current_r_sq);
+
+        // 視界攔截機制
+        if (current_r <= r_plus) {
+            std::cout << " [系統提示] 光子已穿過外事件視界 (r = " << current_r
+                      << " <= r+ = " << r_plus << ")，終止積分演化。\n";
+            break;
+        }
+
+        // 第 1 步 (k1)
+        get_geometry_at_x(current_state.x, &lapse, &deriv_lapse
+                            , &shift, &deriv_shift
+                          , &inv_spatial_metric, &deriv_spatial_metric
+                            , &extrinsic_curvature);
+
+        gr::photon_geodesic_equation_with_constraint(
+            make_not_null(&k1_deriv.x), make_not_null(&k1_deriv.pi),
+            make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
+            current_state.x, current_state.pi,
+            lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
+                            , deriv_spatial_metric, extrinsic_curvature
+        );
+
+        // 第 2 步 (k2)
+        update_state(temp_state, current_state
+                                , 0.5 * dt, k1_deriv.x, k1_deriv.pi);
+        get_geometry_at_x(temp_state.x, &lapse, &deriv_lapse
+                        , &shift, &deriv_shift, &inv_spatial_metric
+                          , &deriv_spatial_metric, &extrinsic_curvature);
+
+        gr::photon_geodesic_equation_with_constraint(
+            make_not_null(&k2_deriv.x), make_not_null(&k2_deriv.pi),
+            make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
+            temp_state.x, temp_state.pi,
+            lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
+                            , deriv_spatial_metric, extrinsic_curvature
+        );
+
+        // 第 3 步 (k3)
+        update_state(temp_state, current_state
+                                , 0.5 * dt, k2_deriv.x, k2_deriv.pi);
+        get_geometry_at_x(temp_state.x, &lapse, &deriv_lapse, &shift
+                            , &deriv_shift, &inv_spatial_metric
+                          , &deriv_spatial_metric, &extrinsic_curvature);
+
+        gr::photon_geodesic_equation_with_constraint(
+            make_not_null(&k3_deriv.x), make_not_null(&k3_deriv.pi),
+            make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
+            temp_state.x, temp_state.pi,
+            lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
+                                , deriv_spatial_metric, extrinsic_curvature
+        );
+
+        // 第 4 步 (k4)
+        update_state(temp_state, current_state, dt, k3_deriv.x, k3_deriv.pi);
+        get_geometry_at_x(temp_state.x, &lapse, &deriv_lapse, &shift
+                                    , &deriv_shift, &inv_spatial_metric
+                                , &deriv_spatial_metric, &extrinsic_curvature);
+
+        gr::photon_geodesic_equation_with_constraint(
+            make_not_null(&k4_deriv.x), make_not_null(&k4_deriv.pi),
+            make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
+            temp_state.x, temp_state.pi,
+            lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
+                                , deriv_spatial_metric, extrinsic_curvature
+        );
+
+        // 核心加權更新 (位置與動量步進)
+        for (size_t i = 0; i < Dim; ++i) {
+            current_state.x[i]  += (dt / 6.0) * (k1_deriv.x[i]
+                    + 2.0 * k2_deriv.x[i]  + 2.0 * k3_deriv.x[i]
+                    + k4_deriv.x[i]);
+            current_state.pi[i] += (dt / 6.0) * (k1_deriv.pi[i]
+                    + 2.0 * k2_deriv.pi[i] + 2.0 * k3_deriv.pi[i]
+                    + k4_deriv.pi[i]);
+        }
+
+        t += dt;
+
+        // =====================================================================
+        // 數據最新同步區：重新評估當前位置的代數約束與幾何
+        // =====================================================================
+        get_geometry_at_x(current_state.x, &lapse, &deriv_lapse
+                        , &shift, &deriv_shift, &inv_spatial_metric
+                        , &deriv_spatial_metric, &extrinsic_curvature);
+
+        // 重新評估測地線約束，確保 current_p0 的代數正確性
+        PhotonState dummy_deriv;
+        gr::photon_geodesic_equation_with_constraint(
+            make_not_null(&dummy_deriv.x), make_not_null(&dummy_deriv.pi),
+            make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
+            current_state.x, current_state.pi,
+            lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
+                                , deriv_spatial_metric, extrinsic_curvature
+        );
+
+        // 計算物理守恆量 E 與 Lz
+        double pi_sq = 0.0;
+        double beta_pi = 0.0;
+        for (size_t i = 0; i < Dim; ++i) {
+            beta_pi += shift.get(i) * current_state.pi[i];
+            for (size_t j = 0; j < Dim; ++j) {
+                pi_sq += inv_spatial_metric.get(i, j)
+                        * current_state.pi[i] * current_state.pi[j];
+            }
+        }
+        double true_energy = lapse.get() * std::sqrt(pi_sq) - beta_pi;
+        double true_Lz = current_state.x[0] * current_state.pi[1]
+                        - current_state.x[1] * current_state.pi[0];
+
+        // 完整觀測數據每隔一定步數輸出（或在此直接輸出）
+        // 由於 dt=0.001 較細，可設定每前進 0.05 座標時間印一次
+        if (std::fmod(t + 1e-9, 0.05) < dt) {
+            std::cout << "Time: " << t
+                      << " | Pos: (" << x_coord << ", "
+                                     << y_coord << ", " << z_coord << ")"
+                      << " | Kerr_r: " << current_r
+                      << " | P^0: " << current_p0.get()
+                      << " | E: " << true_energy
+                      << " | Lz: " << true_Lz << "\n";
+        }
+    }
+    std::cout << "=========================================================\n";
+    std::cout << " 模擬完成！\n";
+    std::cout << "=========================================================\n";
+}
+
+// ============================================================================
+// 3. 主程式進入點
+// ============================================================================
+int main() {
+    // 設定高解析度時間步進
+    double t_start = 0.0;
+    double t_end   = 40.0;
+    double dt      = 0.001;
+
+    // 設定黑洞物理參數 (Kerr-Schild 背景)
+    double black_hole_mass = 1.0;
+    std::array<double, 3> black_hole_spin = {{0.0, 0.0, 0.7}};
+    std::array<double, 3> black_hole_center = {{0.0, 0.0, 0.0}};
+
+    using kerr_solution = gr::Solutions::KerrSchild;
+    kerr_solution kerr_space(black_hole_mass,
+                            black_hole_spin, black_hole_center);
+
+    double M = kerr_space.mass();
+    const std::array<double, 3>& spin_vector = kerr_space.dimensionless_spin();
+    double a = std::sqrt(spin_vector[0] * spin_vector[0] +
+                         spin_vector[1] * spin_vector[1] +
+                         spin_vector[2] * spin_vector[2]) * M;
+    double r_plus = M + std::sqrt(M * M - a * a);
+
+    std::cout << "--- 黑洞物理特徵與視界參數 ---\n";
+    std::cout << "Mass (M)        : " << M << "\n";
+    std::cout << "Spin Param (a)  : " << a << "\n";
+    std::cout << "Event Horizon r+: " << r_plus << "\n\n";
+
+    // =========================================================================
+    // 物理初始值設定：Kerr 順向不穩定光子環 (Prograde Photon Ring) 臨界解
+    // =========================================================================
+    double target_energy = 1.0;
+
+    PhotonState init_state;
+    // 1. 將光子放在 x = 6.0M 處，這遠大於視界，絕對不會被誤殺
+    init_state.x[0] = 6.000000;
+    init_state.x[1] = 0.000000;
+    init_state.x[2] = 0.000000;
+
+    // 2. 給定前進方向：我們讓它稍微往內切 (-0.4)，同時帶有強烈的切向繞轉動量 (1.0)
+    init_state.pi[0] = -0.400000; // \Pi_x < 0，代表光子一開始會一邊向黑洞靠近
+    init_state.pi[1] =  1.000000; // \Pi_y > 0，提供足夠的角動量讓它在近處繞行
+    init_state.pi[2] =  0.000000; // \Pi_z = 0，鎖定在赤道面
+
+    // =========================================================================
+    // 初始動量「光速條件」自動校正機制 (Null Condition Corrector)
+    // =========================================================================
+    using tags_list = tmpl::list<
+        gr::Tags::Lapse<double>,
+        gr::Tags::Shift<double, Dim, FrameType>,
+        gr::Tags::InverseSpatialMetric<double, Dim, FrameType>>;
+
+    const auto init_vars
+        = kerr_space.variables(init_state.x, 0.0, tags_list{});
+    const auto& lapse
+        = get<gr::Tags::Lapse<double>>(init_vars);
+    const auto& shift
+        = get<gr::Tags::Shift<double, Dim, FrameType>>(init_vars);
+    const auto& inv_spatial_metric
+    = get<gr::Tags::InverseSpatialMetric<double, Dim, FrameType>>(init_vars);
+
+    // 計算粗略動量下的幾何內積
+    double pi_sq = 0.0;
+    double beta_pi = 0.0;
+    for (size_t i = 0; i < Dim; ++i) {
+        beta_pi += shift.get(i) * init_state.pi[i];
+        for (size_t j = 0; j < Dim; ++j) {
+            pi_sq += inv_spatial_metric.get(i, j)
+                    * init_state.pi[i] * init_state.pi[j];
+        }
+    }
+
+    // 求解滿足 3+1 分解光速條件下，動量所需的縮放因子 k_factor
+    // 方程：(target_E + k*beta_pi)^2 = k^2 * alpha^2 * pi_sq
+    double A = lapse.get() * lapse.get() * pi_sq - beta_pi * beta_pi;
+    double B = -2.0 * target_energy * beta_pi;
+    double C = -target_energy * target_energy;
+
+    double discriminant = B * B - 4.0 * A * C;
+    double k_factor = (-B + std::sqrt(discriminant)) / (2.0 * A);
+
+    std::cout << "--- 初始動量 Null Condition 校正報告 ---\n";
+    std::cout << "期望守恆能量 Target E       : " << target_energy << "\n";
+    std::cout << "自動計算光速修正因子 k_factor : " << k_factor << "\n";
+
+    // 強制重整化歸一，讓初始光子 100% 符合零測地線
+    for (size_t i = 0; i < Dim; ++i) {
+        init_state.pi[i] *= k_factor;
+    }
+    std::cout << "👉 初始共變動量已與背景時空幾何完美達成光速約束！\n\n";
+
+    // =========================================================================
+
+    // 定義動態重力場幾何解的 Callback 閉包
+    auto get_geometry_callback = [&kerr_space](
+        const tnsr::I<DataType, Dim, FrameType>& x,
+        Scalar<DataType>* lapse_ptr,
+        tnsr::i<DataType, Dim, FrameType>* deriv_lapse,
+        tnsr::I<DataType, Dim, FrameType>* shift_ptr,
+        tnsr::iJ<DataType, Dim, FrameType>* deriv_shift,
+        tnsr::II<DataType, Dim, FrameType>* inv_spatial_metric_ptr,
+        tnsr::ijj<DataType, Dim, FrameType>* deriv_spatial_metric,
+        tnsr::ii<DataType, Dim, FrameType>* extrinsic_curvature)
+    {
+        using full_tags_list = tmpl::list<
+            gr::Tags::Lapse<DataType>,
+            kerr_solution::DerivLapse<DataType, FrameType>,
+            gr::Tags::Shift<DataType, Dim, FrameType>,
+            kerr_solution::DerivShift<DataType, FrameType>,
+            gr::Tags::InverseSpatialMetric<DataType, Dim, FrameType>,
+            kerr_solution::DerivSpatialMetric<DataType, FrameType>,
+            gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>;
+
+        const auto kerr_vars = kerr_space.variables(x, 0.0, full_tags_list{});
+
+        *lapse_ptr = get<gr::Tags::Lapse<DataType>>(kerr_vars);
+        *deriv_lapse
+        = get<kerr_solution::DerivLapse<DataType, FrameType>>(kerr_vars);
+        *shift_ptr
+        = get<gr::Tags::Shift<DataType, Dim, FrameType>>(kerr_vars);
+        *deriv_shift
+        = get<kerr_solution::DerivShift<DataType, FrameType>>(kerr_vars);
+        *inv_spatial_metric_ptr
+    = get<gr::Tags::InverseSpatialMetric<DataType, Dim, FrameType>>(kerr_vars);
+        *deriv_spatial_metric
+    = get<kerr_solution::DerivSpatialMetric<DataType, FrameType>>(kerr_vars);
+        *extrinsic_curvature
+    = get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
+    };
+
+    // 啟動步進器演化
+    evolve_photon_rk4(t_start, t_end, dt
+        , init_state, r_plus, a, get_geometry_callback);
+
+    return 0;
+}

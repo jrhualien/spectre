@@ -8,6 +8,7 @@ add_spectre_library(${LIBRARY})
 spectre_target_sources(
   ${LIBRARY}
   PRIVATE
+  NullGeodesic.cpp
   Christoffel.cpp
   CubicCurvatureScalars.cpp
   DerivativeSpatialMetric.cpp
@@ -44,6 +45,7 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
+  NullGeodesic.hpp
   Christoffel.hpp
   CubicCurvatureScalars.hpp
   DerivativeSpatialMetric.hpp
