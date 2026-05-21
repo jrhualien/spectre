@@ -82,8 +82,32 @@ void evolve_photon_rk4(
     tnsr::ijj<DataType, Dim, FrameType> deriv_spatial_metric;
     tnsr::ii<DataType, Dim, FrameType> extrinsic_curvature;
 
+    // =====================================================================
+    // [新增] 取得初始狀態下的幾何與守恆量，作為計算相對誤差的基準
+    // =====================================================================
+    get_geometry_at_x(init_state.x, &lapse, &deriv_lapse, &shift, &deriv_shift,
+        &inv_spatial_metric, &deriv_spatial_metric, &extrinsic_curvature);
+
+    double init_pi_sq = 0.0;
+    double init_beta_pi = 0.0;
+    for (size_t i = 0; i < Dim; ++i) {
+        init_beta_pi += shift.get(i) * init_state.pi[i];
+        for (size_t j = 0; j < Dim; ++j) {
+            init_pi_sq += inv_spatial_metric.get(i, j)
+            * init_state.pi[i] * init_state.pi[j];
+        }
+    }
+    double initial_energy
+        = lapse.get() * std::sqrt(init_pi_sq) - init_beta_pi;
+    double initial_Lz
+        = init_state.x[0] * init_state.pi[1]
+        - init_state.x[1] * init_state.pi[0];
+    // =====================================================================
+
     std::cout << "=========================================================\n";
     std::cout << " 開始純 C++ 零測地線 RK4 軌跡積分演化 \n";
+    std::cout << " 基準初始能量 (E) : " << initial_energy << "\n";
+    std::cout << " 基準初始角動量 (Lz): " << initial_Lz << "\n";
     std::cout << "=========================================================\n";
 
     std::cout.setf(std::ios::fixed);
@@ -218,6 +242,13 @@ void evolve_photon_rk4(
         double true_Lz = current_state.x[0] * current_state.pi[1]
                         - current_state.x[1] * current_state.pi[0];
 
+        // =====================================================================
+        // [新增] 計算相對誤差 (Relative Error)
+        // =====================================================================
+        double rel_err_energy
+        = std::abs((true_energy - initial_energy) / initial_energy);
+        double rel_err_Lz     = std::abs((true_Lz - initial_Lz) / initial_Lz);
+
         // 完整觀測數據每隔一定步數輸出（或在此直接輸出）
         // 由於 dt=0.001 較細，可設定每前進 0.05 座標時間印一次
         if (std::fmod(t + 1e-9, 0.05) < dt) {
@@ -226,8 +257,10 @@ void evolve_photon_rk4(
                                      << y_coord << ", " << z_coord << ")"
                       << " | Kerr_r: " << current_r
                       << " | P^0: " << current_p0.get()
-                      << " | E: " << true_energy
-                      << " | Lz: " << true_Lz << "\n";
+                      << " | E RelErr: "
+            << std::scientific << rel_err_energy << std::fixed
+                      << " | Lz RelErr: "
+            << std::scientific << rel_err_Lz << std::fixed << "\n";
         }
     }
     std::cout << "=========================================================\n";
