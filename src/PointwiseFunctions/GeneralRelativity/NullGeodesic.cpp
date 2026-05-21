@@ -29,8 +29,8 @@ void photon_geodesic_equation_with_constraint(
     const tnsr::iJ<DataType, Dim, Frame>& deriv_shift,
     const tnsr::II<DataType, Dim, Frame>& inv_spatial_metric,
     const tnsr::ijj<DataType, Dim, Frame>& deriv_spatial_metric,
-    // [[maybe_unused]]
-    //const tnsr::ii<DataType, Dim, Frame>& extrinsic_curvature) {
+    [[maybe_unused]] const tnsr::ii<DataType, Dim, Frame>& extrinsic_curvature
+    ) {
 
   // -------------------------------------------------------------------------
   // 1. 計算逆變空間動量 p^i = \gamma^{ij} p_j

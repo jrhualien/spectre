@@ -1,6 +1,8 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
+// make -j8 RunNullGeodesic2
+// ./bin/RunNullGeodesic2
 #include <cstddef>
 #include <cmath>
 #include <iostream>
@@ -292,11 +294,12 @@ int main() {
                          spin_vector[1] * spin_vector[1] +
                          spin_vector[2] * spin_vector[2]) * M;
     double r_plus = M + std::sqrt(M * M - a * a);
-
+    std::cout << "=========================================================\n";
     std::cout << "--- 黑洞物理特徵與視界參數 ---\n";
     std::cout << "Mass (M)        : " << M << "\n";
     std::cout << "Spin Param (a)  : " << a << "\n";
     std::cout << "Event Horizon r+: " << r_plus << "\n\n";
+    std::cout << "=========================================================\n";
 
     // =========================================================================
     // 物理初始值設定：Kerr 順向不穩定光子環 (Prograde Photon Ring) 臨界解
@@ -355,11 +358,64 @@ int main() {
     std::cout << "期望守恆能量 Target E       : " << target_energy << "\n";
     std::cout << "自動計算光速修正因子 k_factor : " << k_factor << "\n";
 
-    // 強制重整化歸一，讓初始光子 100% 符合零測地線
+    // 1. 強制重整化歸一，讓初始光子符合零測地線
     for (size_t i = 0; i < Dim; ++i) {
         init_state.pi[i] *= k_factor;
     }
-    std::cout << "👉 初始共變動量已與背景時空幾何完美達成光速約束！\n\n";
+
+    // 2. [核心修改] 使用校正後的新動量，重新計算時空幾何內積
+    double new_beta_pi = 0.0;
+    double new_pi_sq = 0.0;
+    for (size_t i = 0; i < Dim; ++i) {
+        new_beta_pi += shift.get(i) * init_state.pi[i];
+        for (size_t j = 0; j < Dim; ++j) {
+            new_pi_sq += inv_spatial_metric.get(i, j)
+                        * init_state.pi[i] * init_state.pi[j];
+        }
+    }
+
+    // 3. 計算 3+1 零測地線方程的左右兩側數值
+    // 左式：(E + \beta^i \pi_i)^2
+    double lhs = (target_energy + new_beta_pi) * (target_energy + new_beta_pi);
+    // 右式：\alpha^2 (\gamma^{ij} \pi_i \pi_j)
+    double rhs = lapse.get() * lapse.get() * new_pi_sq;
+
+    // 兩者相減的絕對值即為與真正光速條件的「偏離量（殘差）」
+    double null_condition_residual = std::abs(lhs - rhs);
+
+    // 4. 印出結果（強制開啟科學記號與十六進位底層直）
+    std::cout << std::setprecision(16);
+
+    std::cout << "校正後新動量 pi_i (Covariant) : [";
+    for (size_t i = 0; i < Dim; ++i) {
+        std::cout << init_state.pi[i];
+        if (i < Dim - 1) {
+            std::cout << ", ";
+        }
+    }
+    std::cout << "]\n";
+
+    std::cout << "---------------------------------------------------------\n";
+    std::cout << "------ Null constraint check ------\n";
+    std::cout << "(E + beta^i * pi_i)^2 = alpha^2 * (gamma^ij * pi_i * pi_j)\n";
+
+    // 顯示科學記號 (十進位極限)
+    std::cout << std::scientific;
+    std::cout << "  - 方程左式 LHS (Scientific) : " << lhs << "\n";
+    std::cout << "  - 方程右式 RHS (Scientific) : " << rhs << "\n";
+    std::cout
+    << "  - 物理約束殘差 (Scientific) : " << null_condition_residual << "\n";
+
+    // [終極逼供] 顯示十六進位浮點數 (記憶體內部完全真實的二進位直)
+    std::cout << std::hexfloat;
+    std::cout << "  - 方程左式 LHS (Hexfloat)   : " << lhs << "\n";
+    std::cout << "  - 方程右式 RHS (Hexfloat)   : " << rhs << "\n";
+    std::cout
+    << "  - 物理約束殘差 (Hexfloat)   : " << null_condition_residual << "\n";
+    std::cout << "---------------------------------------------------------\n";
+
+    // 恢復預設格式
+    std::cout << std::defaultfloat;
 
     // =========================================================================
 
