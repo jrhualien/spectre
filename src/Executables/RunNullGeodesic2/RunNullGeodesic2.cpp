@@ -2,12 +2,13 @@
 // See LICENSE.txt for details.
 
 // make -j8 RunNullGeodesic2
-// ./bin/RunNullGeodesic2
+// $SPECTRE_HOME/build_release/bin/RunNullGeodesic2
 #include <cstddef>
 #include <cmath>
 #include <iostream>
 #include <vector>
 #include <functional>
+#include <iomanip>
 
 // SpECTRE 核心與張量基礎設施
 #include "DataStructures/Tensor/Tensor.hpp"
@@ -21,8 +22,13 @@
 // 時空幾何解析解（Kerr-Schild 黑洞）
 #include "PointwiseFunctions/AnalyticSolutions/GeneralRelativity/KerrSchild.hpp"
 
-// 你編編譯成功的零測地線 RHS 方程
+// 你編譯成功的零測地線 RHS 方程
 #include "PointwiseFunctions/GeneralRelativity/NullGeodesic.hpp"
+
+// 引入 H5 輸出所需的標頭檔
+#include "IO/H5/File.hpp"
+#include "IO/H5/Dat.hpp"
+#include "IO/H5/AccessType.hpp"
 
 using DataType = double;
 constexpr size_t Dim = 3;
@@ -65,7 +71,8 @@ void evolve_photon_rk4(
         tnsr::II<DataType, Dim, FrameType>*,
         tnsr::ijj<DataType, Dim, FrameType>*,
         tnsr::ii<DataType, Dim, FrameType>*
-    )>& get_geometry_at_x)
+    )>& get_geometry_at_x,
+    std::vector<std::vector<double>>& trajectory_data)
 {
     double t = start_time;
     PhotonState current_state = init_state;
@@ -85,7 +92,7 @@ void evolve_photon_rk4(
     tnsr::ii<DataType, Dim, FrameType> extrinsic_curvature;
 
     // =====================================================================
-    // [新增] 取得初始狀態下的幾何與守恆量，作為計算相對誤差的基準
+    // 取得初始狀態下的幾何與守恆量，作為計算相對誤差的基準
     // =====================================================================
     get_geometry_at_x(init_state.x, &lapse, &deriv_lapse, &shift, &deriv_shift,
         &inv_spatial_metric, &deriv_spatial_metric, &extrinsic_curvature);
@@ -99,6 +106,7 @@ void evolve_photon_rk4(
             * init_state.pi[i] * init_state.pi[j];
         }
     }
+    // 這裡就是在計算 E = \alpha * E_{local} - \beta^i \pi_i
     double initial_energy
         = lapse.get() * std::sqrt(init_pi_sq) - init_beta_pi;
     double initial_Lz
@@ -115,13 +123,28 @@ void evolve_photon_rk4(
     std::cout.setf(std::ios::fixed);
     std::cout.precision(6);
 
+    // =====================================================================
+    // 預先計算 t=0 時的 P^0，並初始化相對誤差變數
+    // =====================================================================
+    PhotonState dummy_deriv_init;
+    gr::photon_geodesic_equation_with_constraint(
+        make_not_null(&dummy_deriv_init.x), make_not_null(&dummy_deriv_init.pi),
+        make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
+        current_state.x, current_state.pi,
+        lapse, deriv_lapse, shift, deriv_shift,
+        inv_spatial_metric, deriv_spatial_metric, extrinsic_curvature
+    );
+
+    double current_rel_err_energy = 0.0;
+    double current_rel_err_Lz = 0.0;
+
     while (t < end_time) {
         if (t + dt > end_time) {
             dt = end_time - t;
         }
 
         // ---------------------------------------------------------------------
-        // 核心幾何安全判定：計算光子在 Kerr-Schild 座標下的實際 r 值
+        // 核心幾何安全判定：將 Kerr-Schild 座標下的實際 r 值計算移至迴圈開頭
         // ---------------------------------------------------------------------
         double x_coord = current_state.x[0];
         double y_coord = current_state.x[1];
@@ -135,6 +158,32 @@ void evolve_photon_rk4(
                 std::sqrt(intermediate_val * intermediate_val
                 + 4.0 * a_sq * z_coord * z_coord));
         double current_r = std::sqrt(current_r_sq);
+
+        // 【新增】計算當地觀測者測量到的局部能量 (E_local = alpha * P^0)
+        double current_e_local = lapse.get() * current_p0.get();
+
+        // 將所有當下數據打包成一個 vector 記錄下來（替換為 current_e_local）
+        trajectory_data.push_back({
+            t,
+            current_state.x[0], current_state.x[1], current_state.x[2],
+            current_state.pi[0], current_state.pi[1], current_state.pi[2],
+            current_e_local, current_rel_err_energy, current_rel_err_Lz,
+            current_r
+        });
+
+        // 完整觀測數據每隔一定步數輸出（替換終端機的標籤與數值）
+        if (std::fmod(t + 1e-9, 0.05) < dt) {
+            std::cout << "Time: " << t
+                      << " | Pos: (" << current_state.x[0] << ", "
+                                     << current_state.x[1] << ", "
+                                     << current_state.x[2] << ")"
+                      << " | Kerr_r: " << current_r
+                      << " | E_local: " << current_e_local
+                      << " | E RelErr: "
+                      << std::scientific << current_rel_err_energy << std::fixed
+                << " | Lz RelErr: "
+                << std::scientific << current_rel_err_Lz << std::fixed << "\n";
+        }
 
         // 視界攔截機制
         if (current_r <= r_plus) {
@@ -240,30 +289,21 @@ void evolve_photon_rk4(
                         * current_state.pi[i] * current_state.pi[j];
             }
         }
+        // 同樣完美對應 E = \alpha * E_{local} - \beta^i \pi_i
         double true_energy = lapse.get() * std::sqrt(pi_sq) - beta_pi;
         double true_Lz = current_state.x[0] * current_state.pi[1]
                         - current_state.x[1] * current_state.pi[0];
 
-        // =====================================================================
-        // [新增] 計算相對誤差 (Relative Error)
-        // =====================================================================
+        // 計算相對誤差 (Relative Error)
         double rel_err_energy
-        = std::abs((true_energy - initial_energy) / initial_energy);
-        double rel_err_Lz     = std::abs((true_Lz - initial_Lz) / initial_Lz);
+                = std::abs((true_energy - initial_energy) / initial_energy);
+        double rel_err_Lz
+                = std::abs((true_Lz - initial_Lz) / initial_Lz);
 
-        // 完整觀測數據每隔一定步數輸出（或在此直接輸出）
-        // 由於 dt=0.001 較細，可設定每前進 0.05 座標時間印一次
-        if (std::fmod(t + 1e-9, 0.05) < dt) {
-            std::cout << "Time: " << t
-                      << " | Pos: (" << x_coord << ", "
-                                     << y_coord << ", " << z_coord << ")"
-                      << " | Kerr_r: " << current_r
-                      << " | P^0: " << current_p0.get()
-                      << " | E RelErr: "
-            << std::scientific << rel_err_energy << std::fixed
-                      << " | Lz RelErr: "
-            << std::scientific << rel_err_Lz << std::fixed << "\n";
-        }
+        // 更新變數，供下一步的 trajectory_data.push_back 記錄使用
+        current_rel_err_energy = rel_err_energy;
+        current_rel_err_Lz = rel_err_Lz;
+
     }
     std::cout << "=========================================================\n";
     std::cout << " 模擬完成！\n";
@@ -281,7 +321,7 @@ int main() {
 
     // 設定黑洞物理參數 (Kerr-Schild 背景)
     double black_hole_mass = 1.0;
-    std::array<double, 3> black_hole_spin = {{0.0, 0.0, 0.7}};
+    std::array<double, 3> black_hole_spin = {{0.0, 0.0, 0.0}};
     std::array<double, 3> black_hole_center = {{0.0, 0.0, 0.0}};
 
     using kerr_solution = gr::Solutions::KerrSchild;
@@ -363,7 +403,7 @@ int main() {
         init_state.pi[i] *= k_factor;
     }
 
-    // 2. [核心修改] 使用校正後的新動量，重新計算時空幾何內積
+    // 2. 使用校正後的新動量，重新計算時空幾何內積
     double new_beta_pi = 0.0;
     double new_pi_sq = 0.0;
     for (size_t i = 0; i < Dim; ++i) {
@@ -375,15 +415,11 @@ int main() {
     }
 
     // 3. 計算 3+1 零測地線方程的左右兩側數值
-    // 左式：(E + \beta^i \pi_i)^2
     double lhs = (target_energy + new_beta_pi) * (target_energy + new_beta_pi);
-    // 右式：\alpha^2 (\gamma^{ij} \pi_i \pi_j)
     double rhs = lapse.get() * lapse.get() * new_pi_sq;
-
-    // 兩者相減的絕對值即為與真正光速條件的「偏離量（殘差）」
     double null_condition_residual = std::abs(lhs - rhs);
 
-    // 4. 印出結果（強制開啟科學記號與十六進位底層直）
+    // 4. 印出結果
     std::cout << std::setprecision(16);
 
     std::cout << "校正後新動量 pi_i (Covariant) : [";
@@ -399,22 +435,19 @@ int main() {
     std::cout << "------ Null constraint check ------\n";
     std::cout << "(E + beta^i * pi_i)^2 = alpha^2 * (gamma^ij * pi_i * pi_j)\n";
 
-    // 顯示科學記號 (十進位極限)
     std::cout << std::scientific;
     std::cout << "  - 方程左式 LHS (Scientific) : " << lhs << "\n";
     std::cout << "  - 方程右式 RHS (Scientific) : " << rhs << "\n";
-    std::cout
-    << "  - 物理約束殘差 (Scientific) : " << null_condition_residual << "\n";
+    std::cout << "  - 物理約束殘差 (Scientific) : "
+              << null_condition_residual << "\n";
 
-    // [終極逼供] 顯示十六進位浮點數 (記憶體內部完全真實的二進位直)
     std::cout << std::hexfloat;
     std::cout << "  - 方程左式 LHS (Hexfloat)   : " << lhs << "\n";
     std::cout << "  - 方程右式 RHS (Hexfloat)   : " << rhs << "\n";
-    std::cout
-    << "  - 物理約束殘差 (Hexfloat)   : " << null_condition_residual << "\n";
+    std::cout << "  - 物理約束殘差 (Hexfloat)   : "
+              << null_condition_residual << "\n";
     std::cout << "---------------------------------------------------------\n";
 
-    // 恢復預設格式
     std::cout << std::defaultfloat;
 
     // =========================================================================
@@ -456,9 +489,39 @@ int main() {
     = get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
     };
 
+    // =========================================================================
+    // 準備一個容器來儲存每一步的狀態：存放 11 個純數字
+    // =========================================================================
+    std::vector<std::vector<double>> trajectory_data;
+
     // 啟動步進器演化
-    evolve_photon_rk4(t_start, t_end, dt
-        , init_state, r_plus, a, get_geometry_callback);
+    evolve_photon_rk4(t_start, t_end, dt,
+                      init_state, r_plus, a, get_geometry_callback,
+                      trajectory_data);
+
+    // =========================================================================
+    // 建立 H5 檔案並寫入數據
+    // =========================================================================
+    const std::string h5_filename = "RunNullGeodesic2.h5";
+
+    // 建立 H5 檔案 (設定為可讀寫模式)
+    h5::H5File<h5::AccessType::ReadWrite> h5_file(h5_filename);
+
+    // 【修改】新增了 Kerr_r 的欄位名稱
+    std::vector<std::string> legend{
+        "Time", "X", "Y", "Z", "Pi_x", "Pi_y", "Pi_z",
+        "E_local", "E RelErr", "Lz RelErr", "Kerr_r"
+    };
+
+    // 在 H5 檔案中插入一個 Dat 群組
+    auto& dat_group = h5_file.insert<h5::Dat>("/Trajectory", legend);
+
+    // 寫入數據
+    for (const auto& data_point : trajectory_data) {
+        dat_group.append(data_point);
+    }
+
+    std::cout << "# Results saved to " << h5_filename << std::endl;
 
     return 0;
 }
