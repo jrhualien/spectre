@@ -523,8 +523,8 @@ int main() {
         dat_group.append(data_point);
     }
 
-    std::cout << "# Trajectory results
-    saved to /Trajectory in " << h5_filename << std::endl;
+    std::cout << "# Trajectory results "
+             "saved to /Trajectory in " << h5_filename << std::endl;
 
     // 【關鍵修正】：關閉目前的 /Trajectory 物件，讓後面的程式可以開啟新的物件
     h5_file.close_current_object();
@@ -603,8 +603,8 @@ int main() {
         });
     }
 
-    std::cout << "# Background
-    Volume generation complete. Saved to /BackgroundVolume" << std::endl;
+    std::cout << "# Background Volume generation complete. "
+             "Saved to /BackgroundVolume" << std::endl;
 
     return 0;
 }
