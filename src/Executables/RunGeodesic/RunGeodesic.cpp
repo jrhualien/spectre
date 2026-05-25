@@ -1,6 +1,8 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
+
+// Time like (from GeodesicAccelaration)
 #include <cstddef>
 #include <random>
 #include <iostream>

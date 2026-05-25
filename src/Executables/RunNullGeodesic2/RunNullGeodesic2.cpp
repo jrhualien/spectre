@@ -1,6 +1,7 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
+// 1 Photon
 // make -j8 RunNullGeodesic2
 // $SPECTRE_HOME/build_release/bin/RunNullGeodesic2
 // rm -f RunNullGeodesic2.h5 && $SPECTRE_HOME/build_release/bin/RunNullGeodesic2

@@ -1,7 +1,7 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
-
+// Multiple Photons with yaml
 #include <vector>
 #include <iostream>
 #include "PointwiseFunctions/GeneralRelativity/NullGeodesic.hpp"
