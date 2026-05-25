@@ -3,6 +3,7 @@
 
 // make -j8 RunNullGeodesic2
 // $SPECTRE_HOME/build_release/bin/RunNullGeodesic2
+// rm -f RunNullGeodesic2.h5 && $SPECTRE_HOME/build_release/bin/RunNullGeodesic2
 #include <cstddef>
 #include <cmath>
 #include <iostream>
@@ -19,10 +20,10 @@
 
 // 引入通用相對論標籤 (Tags)
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
-// 時空幾何解析解（Kerr-Schild 黑洞）
+// 時空幾何解析解（Kerr-Schild ）
 #include "PointwiseFunctions/AnalyticSolutions/GeneralRelativity/KerrSchild.hpp"
 
-// 你編譯成功的零測地線 RHS 方程
+// 零測地線 RHS 方程
 #include "PointwiseFunctions/GeneralRelativity/NullGeodesic.hpp"
 
 // 引入 H5 輸出所需的標頭檔
@@ -187,7 +188,7 @@ void evolve_photon_rk4(
 
         // 視界攔截機制
         if (current_r <= r_plus) {
-            std::cout << " [系統提示] 光子已穿過外事件視界 (r = " << current_r
+            std::cout << " 光子已穿過外事件視界 (r = " << current_r
                       << " <= r+ = " << r_plus << ")，終止積分演化。\n";
             break;
         }
@@ -316,7 +317,7 @@ void evolve_photon_rk4(
 int main() {
     // 設定高解析度時間步進
     double t_start = 0.0;
-    double t_end   = 40.0;
+    double t_end   = 20.0;
     double dt      = 0.001;
 
     // 設定黑洞物理參數 (Kerr-Schild 背景)
@@ -348,13 +349,13 @@ int main() {
 
     PhotonState init_state;
     // 1. 將光子放在 x = 6.0M 處，這遠大於視界，絕對不會被誤殺
-    init_state.x[0] = 6.000000;
+    init_state.x[0] = 2.8611129*1.5;
     init_state.x[1] = 0.000000;
     init_state.x[2] = 0.000000;
 
     // 2. 給定前進方向：我們讓它稍微往內切 (-0.4)，同時帶有強烈的切向繞轉動量 (1.0)
-    init_state.pi[0] = -0.400000; // \Pi_x < 0，代表光子一開始會一邊向黑洞靠近
-    init_state.pi[1] =  1.000000; // \Pi_y > 0，提供足夠的角動量讓它在近處繞行
+    init_state.pi[0] =  0.0000; // \Pi_x < 0，代表光子一開始會一邊向黑洞靠近
+    init_state.pi[1] =  1.0000; // \Pi_y > 0，提供足夠的角動量讓它在近處繞行
     init_state.pi[2] =  0.000000; // \Pi_z = 0，鎖定在赤道面
 
     // =========================================================================
@@ -521,7 +522,88 @@ int main() {
         dat_group.append(data_point);
     }
 
-    std::cout << "# Results saved to " << h5_filename << std::endl;
+    std::cout << "# Trajectory results
+    saved to /Trajectory in " << h5_filename << std::endl;
+
+    // 【關鍵修正】：關閉目前的 /Trajectory 物件，讓後面的程式可以開啟新的物件
+    h5_file.close_current_object();
+
+    // =========================================================================
+    // 【新增區塊】輸出 3D 時空背景 (Lapse 與 Shift) 到 HDF5
+    // =========================================================================
+    std::cout << "\nCalculating 3D Background Volume..." << std::endl;
+
+    // 1. 設定 3D Cube 網格參數 (將 int 改為 size_t)
+    size_t N = 50;             // 解析度 50x50x50
+    double box_size = 10.0;    // x, y, z 範圍從 -10 到 10
+    double dx_grid = 2.0 * box_size / (N - 1);
+
+    // 2. 準備儲存資料的陣列
+    std::vector<double> grid_x, grid_y, grid_z;
+    std::vector<double> grid_lapse, grid_shift_x, grid_shift_y, grid_shift_z;
+
+    // 提前分配記憶體以加速 O(N^3) 迴圈
+    size_t total_points = N * N * N; // 現在兩邊都是 size_t，警告消除！
+    grid_x.reserve(total_points);
+    grid_y.reserve(total_points); grid_z.reserve(total_points);
+    grid_lapse.reserve(total_points);
+    grid_shift_x.reserve(total_points);
+    grid_shift_y.reserve(total_points);
+    grid_shift_z.reserve(total_points);
+
+    // 定義要向 KerrSchild 提取的變數清單
+    using volume_tags_list = tmpl::list<
+        gr::Tags::Lapse<double>,
+        gr::Tags::Shift<double, Dim, FrameType>>;
+
+    // 3. 三層迴圈進行空間採樣 (將迴圈變數 i, j, k 也改為 size_t)
+    for (size_t i = 0; i < N; ++i) {
+        double x = -box_size + i * dx_grid;
+        for (size_t j = 0; j < N; ++j) {
+            double y = -box_size + j * dx_grid;
+            for (size_t k = 0; k < N; ++k) {
+                double z = -box_size + k * dx_grid;
+
+                // 打包成 SpECTRE 接受的座標張量
+                tnsr::I<double, Dim, FrameType> coords{{{x, y, z}}};
+
+                // 直接向上面已經建好的 kerr_space 呼叫此座標點的數值
+                const auto volume_vars
+                    = kerr_space.variables(coords, 0.0, volume_tags_list{});
+                const auto& local_lapse
+                    = get<gr::Tags::Lapse<double>>(volume_vars);
+                const auto& local_shift
+                    = get<gr::Tags::Shift<double, Dim, FrameType>>(volume_vars);
+
+                // 存入陣列
+                grid_x.push_back(x);
+                grid_y.push_back(y);
+                grid_z.push_back(z);
+                grid_lapse.push_back(local_lapse.get());
+                grid_shift_x.push_back(local_shift.get(0));
+                grid_shift_y.push_back(local_shift.get(1));
+                grid_shift_z.push_back(local_shift.get(2));
+            }
+        }
+    }
+
+    // 4. 寫入背景資料至同一個 H5 檔案的另一個資料夾
+    std::cout << "Writing Volume Data to HDF5..." << std::endl;
+    auto& vol_group = h5_file.insert<h5::Dat>("/BackgroundVolume",
+        std::vector<std::string>{"X", "Y", "Z",
+        "Lapse", "ShiftX", "ShiftY", "ShiftZ"});
+
+    // 將所有數據組裝成二維 vector，逐列寫入
+    for (size_t idx = 0; idx < grid_x.size(); ++idx) {
+        vol_group.append(std::vector<double>{
+            grid_x[idx], grid_y[idx], grid_z[idx],
+            grid_lapse[idx], grid_shift_x[idx],
+            grid_shift_y[idx], grid_shift_z[idx]
+        });
+    }
+
+    std::cout << "# Background
+    Volume generation complete. Saved to /BackgroundVolume" << std::endl;
 
     return 0;
 }
