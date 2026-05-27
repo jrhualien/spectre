@@ -4,7 +4,8 @@
 // Multiple Photons with OpenMP
 // make -j8 RunNullGeodesic3
 // $SPECTRE_HOME/build_release/bin/RunNullGeodesic3
-// rm -f RunNullGeodesic3.h5 && $SPECTRE_HOME/build_release/bin/RunNullGeodesic3
+// rm -f RunNullGeodesic_Multi.h5
+// && $SPECTRE_HOME/build_release/bin/RunNullGeodesic3
 #include <cstddef>
 #include <cmath>
 #include <iostream>
@@ -170,7 +171,7 @@ void evolve_photon_rk4(
             current_state.x[0], current_state.x[1], current_state.x[2],
             current_state.pi[0], current_state.pi[1], current_state.pi[2],
             current_e_local, current_rel_err_energy, current_rel_err_Lz,
-            current_r
+            current_r,lapse.get(), shift.get(0), shift.get(1), shift.get(2)
         });
 
         // 完整觀測數據每隔一定步數輸出（替換終端機的標籤與數值）
@@ -313,225 +314,49 @@ void evolve_photon_rk4(
 }
 
 // ============================================================================
-// 3. 主程式進入點
-// ============================================================================
-int main() {
-    // 設定高解析度時間步進
-    double t_start = 0.0;
-    double t_end   = 20.0;
-    double dt      = 0.001;
-
-    // 設定黑洞物理參數 (Kerr-Schild 背景)
-    double black_hole_mass = 1.0;
-    std::array<double, 3> black_hole_spin = {{0.0, 0.0, 0.0}};
-    std::array<double, 3> black_hole_center = {{0.0, 0.0, 0.0}};
-
-    using kerr_solution = gr::Solutions::KerrSchild;
-    kerr_solution kerr_space(black_hole_mass,
-                            black_hole_spin, black_hole_center);
-
-    double M = kerr_space.mass();
-    const std::array<double, 3>& spin_vector = kerr_space.dimensionless_spin();
-    double a = std::sqrt(spin_vector[0] * spin_vector[0] +
-                         spin_vector[1] * spin_vector[1] +
-                         spin_vector[2] * spin_vector[2]) * M;
-    double r_plus = M + std::sqrt(M * M - a * a);
-    std::cout << "=========================================================\n";
-    std::cout << "--- 黑洞物理特徵與視界參數 ---\n";
-    std::cout << "Mass (M)        : " << M << "\n";
-    std::cout << "Spin Param (a)  : " << a << "\n";
-    std::cout << "Event Horizon r+: " << r_plus << "\n\n";
-    std::cout << "=========================================================\n";
-
-    // =========================================================================
-    // 物理初始值設定：Kerr 順向不穩定光子環 (Prograde Photon Ring) 臨界解
-    // =========================================================================
-    double target_energy = 1.0;
-
-    PhotonState init_state;
-    // 1. 將光子放在 x = 6.0M 處，這遠大於視界，絕對不會被誤殺
-    init_state.x[0] = 2.8611129*1.5;
-    init_state.x[1] = 0.000000;
-    init_state.x[2] = 0.000000;
-
-    // 2. 給定前進方向：我們讓它稍微往內切 (-0.4)，同時帶有強烈的切向繞轉動量 (1.0)
-    init_state.pi[0] =  0.0000; // \Pi_x < 0，代表光子一開始會一邊向黑洞靠近
-    init_state.pi[1] =  1.0000; // \Pi_y > 0，提供足夠的角動量讓它在近處繞行
-    init_state.pi[2] =  0.000000; // \Pi_z = 0，鎖定在赤道面
-
-    // =========================================================================
-    // 初始動量「光速條件」自動校正機制 (Null Condition Corrector)
-    // =========================================================================
+// 在 main 外面定義這個函式
+// 初始動量自動校正機制 (Null Condition Corrector)」打包成一個獨立的 C++ 函式。
+// 因為你發射幾十顆光子，每顆光子都需要經過這個校正。
+void enforce_null_condition(PhotonState& state,
+                            double target_energy,
+                            const gr::Solutions::KerrSchild& kerr_space) {
     using tags_list = tmpl::list<
         gr::Tags::Lapse<double>,
         gr::Tags::Shift<double, Dim, FrameType>,
         gr::Tags::InverseSpatialMetric<double, Dim, FrameType>>;
 
-    const auto init_vars
-        = kerr_space.variables(init_state.x, 0.0, tags_list{});
-    const auto& lapse
-        = get<gr::Tags::Lapse<double>>(init_vars);
-    const auto& shift
-        = get<gr::Tags::Shift<double, Dim, FrameType>>(init_vars);
+    // 取得當前座標的幾何量
+    const auto init_vars = kerr_space.variables(state.x, 0.0, tags_list{});
+    const auto& lapse = get<gr::Tags::Lapse<double>>(init_vars);
+    const auto& shift = get<gr::Tags::Shift<double, Dim, FrameType>>(init_vars);
     const auto& inv_spatial_metric
     = get<gr::Tags::InverseSpatialMetric<double, Dim, FrameType>>(init_vars);
 
-    // 計算粗略動量下的幾何內積
-    double pi_sq = 0.0;
-    double beta_pi = 0.0;
+    // 計算內積
+    double pi_sq = 0.0, beta_pi = 0.0;
     for (size_t i = 0; i < Dim; ++i) {
-        beta_pi += shift.get(i) * init_state.pi[i];
+        beta_pi += shift.get(i) * state.pi[i];
         for (size_t j = 0; j < Dim; ++j) {
-            pi_sq += inv_spatial_metric.get(i, j)
-                    * init_state.pi[i] * init_state.pi[j];
+            pi_sq += inv_spatial_metric.get(i, j) * state.pi[i] * state.pi[j];
         }
     }
 
-    // 求解滿足 3+1 分解光速條件下，動量所需的縮放因子 k_factor
-    // 方程：(target_E + k*beta_pi)^2 = k^2 * alpha^2 * pi_sq
+    // 解一元二次方程式找 k_factor
     double A = lapse.get() * lapse.get() * pi_sq - beta_pi * beta_pi;
     double B = -2.0 * target_energy * beta_pi;
     double C = -target_energy * target_energy;
+    double k_factor = (-B + std::sqrt(B * B - 4.0 * A * C)) / (2.0 * A);
 
-    double discriminant = B * B - 4.0 * A * C;
-    double k_factor = (-B + std::sqrt(discriminant)) / (2.0 * A);
-
-    std::cout << "--- 初始動量 Null Condition 校正報告 ---\n";
-    std::cout << "期望守恆能量 Target E       : " << target_energy << "\n";
-    std::cout << "自動計算光速修正因子 k_factor : " << k_factor << "\n";
-
-    // 1. 強制重整化歸一，讓初始光子符合零測地線
+    // 校正動量
     for (size_t i = 0; i < Dim; ++i) {
-        init_state.pi[i] *= k_factor;
+        state.pi[i] *= k_factor;
     }
+}
 
-    // 2. 使用校正後的新動量，重新計算時空幾何內積
-    double new_beta_pi = 0.0;
-    double new_pi_sq = 0.0;
-    for (size_t i = 0; i < Dim; ++i) {
-        new_beta_pi += shift.get(i) * init_state.pi[i];
-        for (size_t j = 0; j < Dim; ++j) {
-            new_pi_sq += inv_spatial_metric.get(i, j)
-                        * init_state.pi[i] * init_state.pi[j];
-        }
-    }
-
-    // 3. 計算 3+1 零測地線方程的左右兩側數值
-    double lhs = (target_energy + new_beta_pi) * (target_energy + new_beta_pi);
-    double rhs = lapse.get() * lapse.get() * new_pi_sq;
-    double null_condition_residual = std::abs(lhs - rhs);
-
-    // 4. 印出結果
-    std::cout << std::setprecision(16);
-
-    std::cout << "校正後新動量 pi_i (Covariant) : [";
-    for (size_t i = 0; i < Dim; ++i) {
-        std::cout << init_state.pi[i];
-        if (i < Dim - 1) {
-            std::cout << ", ";
-        }
-    }
-    std::cout << "]\n";
-
-    std::cout << "---------------------------------------------------------\n";
-    std::cout << "------ Null constraint check ------\n";
-    std::cout << "(E + beta^i * pi_i)^2 = alpha^2 * (gamma^ij * pi_i * pi_j)\n";
-
-    std::cout << std::scientific;
-    std::cout << "  - 方程左式 LHS (Scientific) : " << lhs << "\n";
-    std::cout << "  - 方程右式 RHS (Scientific) : " << rhs << "\n";
-    std::cout << "  - 物理約束殘差 (Scientific) : "
-              << null_condition_residual << "\n";
-
-    std::cout << std::hexfloat;
-    std::cout << "  - 方程左式 LHS (Hexfloat)   : " << lhs << "\n";
-    std::cout << "  - 方程右式 RHS (Hexfloat)   : " << rhs << "\n";
-    std::cout << "  - 物理約束殘差 (Hexfloat)   : "
-              << null_condition_residual << "\n";
-    std::cout << "---------------------------------------------------------\n";
-
-    std::cout << std::defaultfloat;
-
-    // =========================================================================
-
-    // 定義動態重力場幾何解的 Callback 閉包
-    auto get_geometry_callback = [&kerr_space](
-        const tnsr::I<DataType, Dim, FrameType>& x,
-        Scalar<DataType>* lapse_ptr,
-        tnsr::i<DataType, Dim, FrameType>* deriv_lapse,
-        tnsr::I<DataType, Dim, FrameType>* shift_ptr,
-        tnsr::iJ<DataType, Dim, FrameType>* deriv_shift,
-        tnsr::II<DataType, Dim, FrameType>* inv_spatial_metric_ptr,
-        tnsr::ijj<DataType, Dim, FrameType>* deriv_spatial_metric,
-        tnsr::ii<DataType, Dim, FrameType>* extrinsic_curvature)
-    {
-        using full_tags_list = tmpl::list<
-            gr::Tags::Lapse<DataType>,
-            kerr_solution::DerivLapse<DataType, FrameType>,
-            gr::Tags::Shift<DataType, Dim, FrameType>,
-            kerr_solution::DerivShift<DataType, FrameType>,
-            gr::Tags::InverseSpatialMetric<DataType, Dim, FrameType>,
-            kerr_solution::DerivSpatialMetric<DataType, FrameType>,
-            gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>;
-
-        const auto kerr_vars = kerr_space.variables(x, 0.0, full_tags_list{});
-
-        *lapse_ptr = get<gr::Tags::Lapse<DataType>>(kerr_vars);
-        *deriv_lapse
-        = get<kerr_solution::DerivLapse<DataType, FrameType>>(kerr_vars);
-        *shift_ptr
-        = get<gr::Tags::Shift<DataType, Dim, FrameType>>(kerr_vars);
-        *deriv_shift
-        = get<kerr_solution::DerivShift<DataType, FrameType>>(kerr_vars);
-        *inv_spatial_metric_ptr
-    = get<gr::Tags::InverseSpatialMetric<DataType, Dim, FrameType>>(kerr_vars);
-        *deriv_spatial_metric
-    = get<kerr_solution::DerivSpatialMetric<DataType, FrameType>>(kerr_vars);
-        *extrinsic_curvature
-    = get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
-    };
-
-    // =========================================================================
-    // 準備一個容器來儲存每一步的狀態：存放 11 個純數字
-    // =========================================================================
-    std::vector<std::vector<double>> trajectory_data;
-
-    // 啟動步進器演化
-    evolve_photon_rk4(t_start, t_end, dt,
-                      init_state, r_plus, a, get_geometry_callback,
-                      trajectory_data);
-
-    // =========================================================================
-    // 建立 H5 檔案並寫入數據
-    // =========================================================================
-    const std::string h5_filename = "RunNullGeodesic3.h5";
-
-    // 建立 H5 檔案 (設定為可讀寫模式)
-    h5::H5File<h5::AccessType::ReadWrite> h5_file(h5_filename);
-
-    // 【修改】新增了 Kerr_r 的欄位名稱
-    std::vector<std::string> legend{
-        "Time", "X", "Y", "Z", "Pi_x", "Pi_y", "Pi_z",
-        "E_local", "E RelErr", "Lz RelErr", "Kerr_r"
-    };
-
-    // 在 H5 檔案中插入一個 Dat 群組
-    auto& dat_group = h5_file.insert<h5::Dat>("/Trajectory", legend);
-
-    // 寫入數據
-    for (const auto& data_point : trajectory_data) {
-        dat_group.append(data_point);
-    }
-
-    std::cout << "# Trajectory results "
-             "saved to /Trajectory in " << h5_filename << std::endl;
-
-    // 【關鍵修正】：關閉目前的 /Trajectory 物件，讓後面的程式可以開啟新的物件
-    h5_file.close_current_object();
-
-    // =========================================================================
-    // 【新增區塊】輸出 3D 時空背景 (Lapse 與 Shift) 到 HDF5
-    // =========================================================================
+// ============================================================================
+// 3D 網格(將其拉出 main 的 loop 迴圈外)
+void generate_3d_background_volume(const gr::Solutions::KerrSchild& kerr_space,
+                h5::H5File<h5::AccessType::ReadWrite>& h5_file) {
     std::cout << "\nCalculating 3D Background Volume..." << std::endl;
 
     // 1. 設定 3D Cube 網格參數 (將 int 改為 size_t)
@@ -546,7 +371,8 @@ int main() {
     // 提前分配記憶體以加速 O(N^3) 迴圈
     size_t total_points = N * N * N; // 現在兩邊都是 size_t，警告消除！
     grid_x.reserve(total_points);
-    grid_y.reserve(total_points); grid_z.reserve(total_points);
+    grid_y.reserve(total_points);
+    grid_z.reserve(total_points);
     grid_lapse.reserve(total_points);
     grid_shift_x.reserve(total_points);
     grid_shift_y.reserve(total_points);
@@ -571,19 +397,19 @@ int main() {
                 // 直接向上面已經建好的 kerr_space 呼叫此座標點的數值
                 const auto volume_vars
                     = kerr_space.variables(coords, 0.0, volume_tags_list{});
-                const auto& local_lapse
-                    = get<gr::Tags::Lapse<double>>(volume_vars);
-                const auto& local_shift
-                    = get<gr::Tags::Shift<double, Dim, FrameType>>(volume_vars);
 
                 // 存入陣列
                 grid_x.push_back(x);
                 grid_y.push_back(y);
                 grid_z.push_back(z);
-                grid_lapse.push_back(local_lapse.get());
-                grid_shift_x.push_back(local_shift.get(0));
-                grid_shift_y.push_back(local_shift.get(1));
-                grid_shift_z.push_back(local_shift.get(2));
+                grid_lapse.push_back(
+                    get<gr::Tags::Lapse<double>>(volume_vars).get());
+                grid_shift_x.push_back(
+        get<gr::Tags::Shift<double, 3, Frame::Inertial>>(volume_vars).get(0));
+                grid_shift_y.push_back(
+        get<gr::Tags::Shift<double, 3, Frame::Inertial>>(volume_vars).get(1));
+                grid_shift_z.push_back(
+        get<gr::Tags::Shift<double, 3, Frame::Inertial>>(volume_vars).get(2));
             }
         }
     }
@@ -603,8 +429,345 @@ int main() {
         });
     }
 
-    std::cout << "# Background Volume generation complete. "
-             "Saved to /BackgroundVolume" << std::endl;
+    // 寫完後記得關閉當前物件
+    h5_file.close_current_object();
+    std::cout << "# Background Volume generation complete." << std::endl;
+}
+
+
+// ============================================================================
+// 3. 主程式進入點
+// ============================================================================
+int main(int argc, char** argv) {
+    // =========================================================================
+    // 1. 積分與黑洞參數設定
+    // =========================================================================
+    double t_start = 0.0;
+    double t_end   = 50.0;
+    double dt      = 0.001;
+
+    double black_hole_mass = 1.0;
+    std::array<double, 3> black_hole_spin = {{0.0, 0.0, 0.7}};
+    std::array<double, 3> black_hole_center = {{0.0, 0.0, 0.0}};
+
+    using kerr_solution = gr::Solutions::KerrSchild;
+    kerr_solution kerr_space(black_hole_mass,
+                black_hole_spin, black_hole_center);
+
+    double M = kerr_space.mass();
+    const std::array<double, 3>& spin_vector = kerr_space.dimensionless_spin();
+    double a = std::sqrt(spin_vector[0] * spin_vector[0] +
+                         spin_vector[1] * spin_vector[1] +
+                         spin_vector[2] * spin_vector[2]) * M;
+    double r_plus = M + std::sqrt(M * M - a * a);
+
+    std::cout << "=========================================================\n";
+    std::cout << "--- 黑洞物理特徵與視界參數 ---\n";
+    std::cout << "Mass (M)        : " << M << "\n";
+    std::cout << "Spin Param (a)  : " << a << "\n";
+    std::cout << "Event Horizon r+: " << r_plus << "\n";
+    std::cout << "=========================================================\n";
+
+    // =========================================================================
+    // 2. 核心功能總開關 (透過 Terminal 指令控制)
+    // =========================================================================
+    bool RUN_BACKGROUND = false; // 預設：不重算背景
+    bool RUN_PHOTONS    = true;  // 預設：計算光子
+
+    // 解析終端機輸入的參數
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--run-bg") {
+            RUN_BACKGROUND = true;
+        } else if (arg == "--skip-photons") {
+            RUN_PHOTONS = false;
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: " << argv[0] << " [options]\n";
+            std::cout << "Options:\n";
+            std::cout << "  --run-bg        :"
+                         "Generate 3D background volume to HDF5.\n";
+            std::cout << "  --skip-photons  :"
+                         "Do NOT calculate photon trajectories.\n";
+            return 0; // 印出說明後直接結束程式
+        } else {
+            std::cout << "Unknown option: " << arg << "\n";
+            std::cout << "Use --help to see available options.\n";
+            return 1;
+        }
+    }
+
+    std::cout << "=========================================================\n";
+    std::cout << "Simulation Flags:\n";
+    std::cout << "  RUN_BACKGROUND : "
+              << (RUN_BACKGROUND ? "TRUE" : "FALSE") << "\n";
+    std::cout << "  RUN_PHOTONS    : "
+              << (RUN_PHOTONS ? "TRUE" : "FALSE") << "\n";
+    std::cout << "=========================================================\n";
+
+
+    // 建立並開啟 HDF5 檔案物件
+    const std::string h5_filename = "RunNullGeodesic_Multi.h5";
+    h5::H5File<h5::AccessType::ReadWrite> h5_file(h5_filename);
+
+    // =========================================================================
+    // 【新增】將黑洞物理參數寫入 HDF5 檔案
+    // =========================================================================
+    std::cout << "Saving Black Hole parameters to HDF5..." << std::endl;
+    std::vector<std::string> param_legend{"Mass", "Spin_a", "Horizon_r_plus"};
+    auto& param_group
+            = h5_file.insert<h5::Dat>("/BlackHoleParameters", param_legend);
+
+    // 將 M, a, r_plus 作為一筆資料寫入
+    param_group.append(std::vector<double>{M, a, r_plus});
+    h5_file.close_current_object();
+
+    // =========================================================================
+    // 3. 區塊一：3D 背景體積生成 (由開關控制) 【修改】
+    // =========================================================================
+    if (RUN_BACKGROUND) {
+        // 呼叫拉到 main 外面的獨立函式，只跑這一次
+        generate_3d_background_volume(kerr_space, h5_file);
+    }
+
+    // =========================================================================
+    // 4. 定義動態重力場幾何解的 Callback 閉包 (光子積分演化必備，保留)
+    // =========================================================================
+    auto get_geometry_callback = [&kerr_space](
+        const tnsr::I<DataType, Dim, FrameType>& x,
+        Scalar<DataType>* lapse_ptr,
+        tnsr::i<DataType, Dim, FrameType>* deriv_lapse,
+        tnsr::I<DataType, Dim, FrameType>* shift_ptr,
+        tnsr::iJ<DataType, Dim, FrameType>* deriv_shift,
+        tnsr::II<DataType, Dim, FrameType>* inv_spatial_metric_ptr,
+        tnsr::ijj<DataType, Dim, FrameType>* deriv_spatial_metric,
+        tnsr::ii<DataType, Dim, FrameType>* extrinsic_curvature)
+    {
+        using full_tags_list = tmpl::list<
+            gr::Tags::Lapse<DataType>,
+            kerr_solution::DerivLapse<DataType, FrameType>,
+            gr::Tags::Shift<DataType, Dim, FrameType>,
+            kerr_solution::DerivShift<DataType, FrameType>,
+            gr::Tags::InverseSpatialMetric<DataType, Dim, FrameType>,
+            kerr_solution::DerivSpatialMetric<DataType, FrameType>,
+            gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>;
+
+        const auto kerr_vars = kerr_space.variables(x, 0.0, full_tags_list{});
+
+        *lapse_ptr = get<gr::Tags::Lapse<DataType>>(kerr_vars);
+        *deriv_lapse
+            = get<kerr_solution::DerivLapse<DataType, FrameType>>(kerr_vars);
+        *shift_ptr
+            = get<gr::Tags::Shift<DataType, Dim, FrameType>>(kerr_vars);
+        *deriv_shift
+            = get<kerr_solution::DerivShift<DataType, FrameType>>(kerr_vars);
+        *inv_spatial_metric_ptr
+    = get<gr::Tags::InverseSpatialMetric<DataType, Dim, FrameType>>(kerr_vars);
+        *deriv_spatial_metric
+    = get<kerr_solution::DerivSpatialMetric<DataType, FrameType>>(kerr_vars);
+        *extrinsic_curvature
+    = get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
+    };
+
+    // =========================================================================
+    // 5. 區塊二：多光子循序演化迴圈 (支援同心圓、直線與點光源模式)
+    // =========================================================================
+    if (RUN_PHOTONS) {
+        double target_energy = 1.0;
+
+        std::vector<std::string> legend{
+            "Time", "X", "Y", "Z", "Pi_x", "Pi_y", "Pi_z",
+            "E_local", "E RelErr", "Lz RelErr", "Kerr_r",
+            "Lapse", "ShiftX", "ShiftY", "ShiftZ"
+        };
+
+        size_t photon_id = 0;
+
+        // =====================================================================
+        // 💡 模式切換開關 (升級為整數選擇)
+        // 0 -> 極座標模式 (同心圓平行發射牆)
+        // 1 -> 直角座標模式 (直線陣列平行發射)
+        // 2 -> 點光源模式 (模擬單一恆星，從一個點呈錐狀向黑洞發射)
+        // =====================================================================
+        int emission_mode = 2;
+
+        // 共同的發射牆 X 座標定錨點 (適用於模式 0 與 1)
+        double x_launch = 10.0;
+
+        if (emission_mode == 1) {
+            std::cout << "\nStarting Cartesian line photon tracking...\n";
+
+            // 設定直線發射參數
+            size_t num_photons_line = 500;
+            double y_start = 8.0 * M;
+            double y_end = 0.0 * M;
+            double dy = (y_end - y_start) / (num_photons_line - 1);
+            double z_constant = 0.0;
+
+            for (size_t p_idx = 0; p_idx < num_photons_line; ++p_idx) {
+                double current_y = y_start + p_idx * dy;
+
+                if (std::abs(current_y) < 2.2 * M && z_constant == 0.0) {
+                    continue;
+                }
+
+                PhotonState init_state;
+                init_state.x[0] = x_launch;
+                init_state.x[1] = current_y;
+                init_state.x[2] = z_constant;
+
+                init_state.pi[0] = -1.0000;
+                init_state.pi[1] = 0.0000;
+                init_state.pi[2] = 0.0000;
+
+                enforce_null_condition(init_state, target_energy, kerr_space);
+
+                std::vector<std::vector<double>> trajectory_data;
+                evolve_photon_rk4(t_start, t_end, dt,
+                                  init_state, r_plus, a, get_geometry_callback,
+                                  trajectory_data);
+
+                std::string dataset_name
+                            = "/Trajectory_" + std::to_string(photon_id);
+                auto& dat_group = h5_file.insert<h5::Dat>(dataset_name, legend);
+
+                for (const auto& data_point : trajectory_data) {
+                    dat_group.append(data_point);
+                }
+                h5_file.close_current_object();
+
+                std::cout << "  -> Photon "
+                          << photon_id << " (Line Pt: " << p_idx
+                          << ", Y=" << current_y
+                          << ") complete. Saved to " << dataset_name << "\n";
+
+                photon_id++;
+            }
+        }
+        else if (emission_mode == 0) {
+            std::cout << "\nStarting concentric circle photon tracking...\n";
+
+            // 同心圓參數
+            size_t num_rings = 200;
+            size_t pts_per_ring = 50;
+            double max_radius = 5.5 * M;
+            double dr = max_radius / num_rings;
+
+            for (size_t r_idx = 1; r_idx <= num_rings; ++r_idx) {
+                double current_r = r_idx * dr;
+
+                for (size_t p_idx = 0; p_idx < pts_per_ring; ++p_idx) {
+                    double theta = 2.0 * M_PI * p_idx / pts_per_ring;
+
+                    double y_coord = current_r * std::cos(theta);
+                    double z_coord = current_r * std::sin(theta);
+
+                    if (current_r < 2.2 * M) {
+                        continue;
+                    }
+
+                    PhotonState init_state;
+                    init_state.x[0] = x_launch;
+                    init_state.x[1] = y_coord;
+                    init_state.x[2] = z_coord;
+
+                    init_state.pi[0] = -1.0000;
+                    init_state.pi[1] = 0.0000;
+                    init_state.pi[2] = 0.0000;
+
+                    enforce_null_condition(init_state,
+                                 target_energy, kerr_space);
+
+                    std::vector<std::vector<double>> trajectory_data;
+                    evolve_photon_rk4(t_start, t_end, dt,
+                            init_state, r_plus, a, get_geometry_callback,
+                            trajectory_data);
+
+                    std::string dataset_name
+                        = "/Trajectory_" + std::to_string(photon_id);
+                    auto& dat_group
+                            = h5_file.insert<h5::Dat>(dataset_name, legend);
+
+                    for (const auto& data_point : trajectory_data) {
+                        dat_group.append(data_point);
+                    }
+                    h5_file.close_current_object();
+
+                    std::cout << "  -> Photon "
+                    << photon_id << " (Ring: " << r_idx
+                    << ", Pt: " << p_idx
+                    << ") complete. Saved to " << dataset_name << "\n";
+
+                    photon_id++;
+                }
+            }
+        }
+        else if (emission_mode == 2) {
+            std::cout << "\nStarting Point Source (Star) photon tracking...\n";
+
+            // 點光源（恆星）的空間座標
+            double x_star = 20.0 * M;
+            double y_star = 0.0 * M;
+            double z_star = 0.0 * M;
+
+            // 光錐發射參數
+            // 恆星向四面八方發光，但我們只模擬朝向黑洞發射的「一個圓錐角」範圍內的光子
+            size_t num_cone_rings = 50;         // 錐體展開的圈數
+            size_t pts_per_ring = 20;           // 每一圈的放射光束數量
+            // 設定你想要的度數 (人類直覺)
+            double cone_angle_degrees = 130.0;
+            // 讓 C++ 自動換算成弧度 (給電腦計算用)
+            double max_cone_angle = cone_angle_degrees * (M_PI / 180.0);
+            double d_angle = max_cone_angle / num_cone_rings;
+
+            for (size_t r_idx = 1; r_idx <= num_cone_rings; ++r_idx) {
+                double current_theta = r_idx * d_angle; // 偏離 -X 軸的角度
+
+                for (size_t p_idx = 0; p_idx < pts_per_ring; ++p_idx) {
+                    double phi = 2.0 * M_PI * p_idx / pts_per_ring; // 圓周方向的方位角
+
+                    PhotonState init_state;
+                    // 所有光子都從恆星座標 (x_star, y_star, z_star) 誕生
+                    init_state.x[0] = x_star;
+                    init_state.x[1] = y_star;
+                    init_state.x[2] = z_star;
+
+                    // 動量呈圓錐狀散開 (主要朝向 -X 方向)
+                    // 球座標轉換至動量空間
+                    init_state.pi[0] = -std::cos(current_theta);
+                    init_state.pi[1] = std::sin(current_theta) * std::cos(phi);
+                    init_state.pi[2] = std::sin(current_theta) * std::sin(phi);
+
+                    // 校正長度使其符合 null condition
+                    enforce_null_condition(init_state,
+                                     target_energy, kerr_space);
+
+                    std::vector<std::vector<double>> trajectory_data;
+                    evolve_photon_rk4(t_start, t_end, dt,
+                            init_state, r_plus, a, get_geometry_callback,
+                            trajectory_data);
+
+                    std::string dataset_name
+                            = "/Trajectory_" + std::to_string(photon_id);
+                    auto& dat_group
+                            = h5_file.insert<h5::Dat>(dataset_name, legend);
+
+                    for (const auto& data_point : trajectory_data) {
+                        dat_group.append(data_point);
+                    }
+                    h5_file.close_current_object();
+
+                    std::cout << "  -> Photon "
+                              << photon_id << " (Cone Ring: " << r_idx
+                              << ", Pt: " << p_idx <<
+                              ") complete. Saved to " << dataset_name << "\n";
+
+                    photon_id++;
+                }
+            }
+        }
+
+        std::cout << "\nAll " << photon_id << " photons tracking finished.\n";
+    }
 
     return 0;
 }
