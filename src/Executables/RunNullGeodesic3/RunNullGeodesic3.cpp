@@ -443,11 +443,11 @@ int main(int argc, char** argv) {
     // 1. 積分與黑洞參數設定
     // =========================================================================
     double t_start = 0.0;
-    double t_end   = 50.0;
+    double t_end   = 200.0;
     double dt      = 0.001;
 
     double black_hole_mass = 1.0;
-    std::array<double, 3> black_hole_spin = {{0.0, 0.0, 0.7}};
+    std::array<double, 3> black_hole_spin = {{0.0, 0.0, 0.0}};
     std::array<double, 3> black_hole_center = {{0.0, 0.0, 0.0}};
 
     using kerr_solution = gr::Solutions::KerrSchild;
@@ -580,75 +580,96 @@ int main(int argc, char** argv) {
             "Lapse", "ShiftX", "ShiftY", "ShiftZ"
         };
 
-        size_t photon_id = 0;
+        size_t photon_id = 1;
 
         // =====================================================================
         // 💡 模式切換開關 (升級為整數選擇)
-        // 0 -> 極座標模式 (同心圓平行發射牆)
-        // 1 -> 直角座標模式 (直線陣列平行發射)
+        // 0 -> 直角座標模式 (直線陣列平行發射 - 適應性網格加細 AMR)
+        // 1 -> 極座標模式 (同心圓平行發射牆)
         // 2 -> 點光源模式 (模擬單一恆星，從一個點呈錐狀向黑洞發射)
         // =====================================================================
+
         int emission_mode = 2;
 
         // 共同的發射牆 X 座標定錨點 (適用於模式 0 與 1)
         double x_launch = 10.0;
 
-        if (emission_mode == 1) {
-            std::cout << "\nStarting Cartesian line photon tracking...\n";
+        if (emission_mode == 0) {
+            std::cout
+                    << "\nStarting Cartesian"
+                    "line photon tracking (AMR mode)...\n";
 
-            // 設定直線發射參數
-            size_t num_photons_line = 500;
-            double y_start = 8.0 * M;
-            double y_end = 0.0 * M;
-            double dy = (y_end - y_start) / (num_photons_line - 1);
+            struct EmissionRegion {
+                std::string name;
+                double y_start;
+                double y_end;
+                size_t num_photons;
+            };
+
             double z_constant = 0.0;
 
-            for (size_t p_idx = 0; p_idx < num_photons_line; ++p_idx) {
-                double current_y = y_start + p_idx * dy;
+            std::vector<EmissionRegion> regions = {
+                {"Direct (Outer)",  10.0 * M,  6.17 * M,  20},
+                {"Lensed (Outer)",  6.17 * M,  5.23 * M,  50},
+                {"Photon Ring",     5.23 * M,  5.19 * M, 400},
+                {"Lensed (Inner)",  5.19 * M,  5.02 * M,  50},
+                {"Direct (Inner)",  5.02 * M,  0.0 * M,   30}
+            };
 
-                if (std::abs(current_y) < 2.2 * M && z_constant == 0.0) {
-                    continue;
+            for (const auto& reg : regions) {
+                if (reg.num_photons == 0) continue;
+
+                double dy = (reg.y_end - reg.y_start) / reg.num_photons;
+
+                std::cout << "\nStarting Region [" << reg.name << "] : Y from "
+                          << reg.y_start << " to " << reg.y_end
+                          << " (" << reg.num_photons << " photons)\n";
+
+                for (size_t p_idx = 0; p_idx < reg.num_photons; ++p_idx) {
+                    double current_y = reg.y_start + (p_idx + 0.5) * dy;
+
+                    PhotonState init_state;
+                    init_state.x[0] = x_launch;
+                    init_state.x[1] = current_y;
+                    init_state.x[2] = z_constant;
+
+                    init_state.pi[0] = -1.0000;
+                    init_state.pi[1] = 0.0000;
+                    init_state.pi[2] = 0.0000;
+
+                    enforce_null_condition(init_state,
+                             target_energy, kerr_space);
+
+                    std::vector<std::vector<double>> trajectory_data;
+                    evolve_photon_rk4(t_start, t_end, dt,
+                            init_state, r_plus, a, get_geometry_callback,
+                            trajectory_data);
+
+                    std::string dataset_name
+                                = "/Trajectory_" + std::to_string(photon_id);
+                    auto& dat_group
+                        = h5_file.insert<h5::Dat>(dataset_name, legend);
+
+                    for (const auto& data_point : trajectory_data) {
+                        dat_group.append(data_point);
+                    }
+                    h5_file.close_current_object();
+
+                    std::cout << "  -> Photon "
+                        << photon_id << " [" << reg.name << "] (Pt: " << p_idx
+                        << ", Y=" << current_y
+                        << ") complete. Saved to " << dataset_name << "\n";
+
+                    photon_id++;
                 }
-
-                PhotonState init_state;
-                init_state.x[0] = x_launch;
-                init_state.x[1] = current_y;
-                init_state.x[2] = z_constant;
-
-                init_state.pi[0] = -1.0000;
-                init_state.pi[1] = 0.0000;
-                init_state.pi[2] = 0.0000;
-
-                enforce_null_condition(init_state, target_energy, kerr_space);
-
-                std::vector<std::vector<double>> trajectory_data;
-                evolve_photon_rk4(t_start, t_end, dt,
-                                  init_state, r_plus, a, get_geometry_callback,
-                                  trajectory_data);
-
-                std::string dataset_name
-                            = "/Trajectory_" + std::to_string(photon_id);
-                auto& dat_group = h5_file.insert<h5::Dat>(dataset_name, legend);
-
-                for (const auto& data_point : trajectory_data) {
-                    dat_group.append(data_point);
-                }
-                h5_file.close_current_object();
-
-                std::cout << "  -> Photon "
-                          << photon_id << " (Line Pt: " << p_idx
-                          << ", Y=" << current_y
-                          << ") complete. Saved to " << dataset_name << "\n";
-
-                photon_id++;
             }
         }
-        else if (emission_mode == 0) {
+        else if (emission_mode == 1) {
             std::cout << "\nStarting concentric circle photon tracking...\n";
 
             // 同心圓參數
-            size_t num_rings = 200;
-            size_t pts_per_ring = 50;
+            size_t num_rings = 1;
+            size_t pts_per_ring = 10;
             double max_radius = 5.5 * M;
             double dr = max_radius / num_rings;
 
@@ -705,16 +726,16 @@ int main(int argc, char** argv) {
             std::cout << "\nStarting Point Source (Star) photon tracking...\n";
 
             // 點光源（恆星）的空間座標
-            double x_star = 20.0 * M;
+            double x_star = 10.0;
             double y_star = 0.0 * M;
             double z_star = 0.0 * M;
 
             // 光錐發射參數
             // 恆星向四面八方發光，但我們只模擬朝向黑洞發射的「一個圓錐角」範圍內的光子
-            size_t num_cone_rings = 50;         // 錐體展開的圈數
-            size_t pts_per_ring = 20;           // 每一圈的放射光束數量
+            size_t num_cone_rings = 5;         // 錐體展開的圈數
+            size_t pts_per_ring = 10;           // 每一圈的放射光束數量
             // 設定你想要的度數 (人類直覺)
-            double cone_angle_degrees = 130.0;
+            double cone_angle_degrees = 120.0;
             // 讓 C++ 自動換算成弧度 (給電腦計算用)
             double max_cone_angle = cone_angle_degrees * (M_PI / 180.0);
             double d_angle = max_cone_angle / num_cone_rings;
