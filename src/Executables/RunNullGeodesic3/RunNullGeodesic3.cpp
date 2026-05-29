@@ -443,7 +443,7 @@ int main(int argc, char** argv) {
     // 1. 積分與黑洞參數設定
     // =========================================================================
     double t_start = 0.0;
-    double t_end   = 200.0;
+    double t_end   = 500.0;
     double dt      = 0.001;
 
     double black_hole_mass = 1.0;
@@ -572,6 +572,10 @@ int main(int argc, char** argv) {
     // 5. 區塊二：多光子循序演化迴圈 (支援同心圓、直線與點光源模式)
     // =========================================================================
     if (RUN_PHOTONS) {
+
+        // 計時開始
+        auto start_time = std::chrono::high_resolution_clock::now();
+
         double target_energy = 1.0;
 
         std::vector<std::string> legend{
@@ -589,11 +593,12 @@ int main(int argc, char** argv) {
         // 2 -> 點光源模式 (模擬單一恆星，從一個點呈錐狀向黑洞發射)
         // =====================================================================
 
-        int emission_mode = 2;
+        int emission_mode = 1;
 
         // 共同的發射牆 X 座標定錨點 (適用於模式 0 與 1)
         double x_launch = 10.0;
 
+        // ===========================================================
         if (emission_mode == 0) {
             std::cout
                     << "\nStarting Cartesian"
@@ -608,12 +613,21 @@ int main(int argc, char** argv) {
 
             double z_constant = 0.0;
 
+            // 擴充後的對稱發射區間 (從 Y = 10M 一路往下掃描到 Y = -10M)
             std::vector<EmissionRegion> regions = {
-                {"Direct (Outer)",  10.0 * M,  6.17 * M,  20},
-                {"Lensed (Outer)",  6.17 * M,  5.23 * M,  50},
-                {"Photon Ring",     5.23 * M,  5.19 * M, 400},
-                {"Lensed (Inner)",  5.19 * M,  5.02 * M,  50},
-                {"Direct (Inner)",  5.02 * M,  0.0 * M,   30}
+                // --- 上半部 (正 Y 方向) ---
+                {"Direct (Outer) Top",  10.0 * M,  6.17 * M,  20},
+                {"Lensed (Outer) Top",   6.17 * M,  5.23 * M, 50},
+                {"Photon Ring Top",      5.23 * M,  5.19 * M, 40},
+                {"Lensed (Inner) Top",   5.19 * M,  5.02 * M,  50},
+                {"Direct (Inner) Top",   5.02 * M,  0.0 * M,   30},
+
+                // --- 下半部 (負 Y 方向) ---
+                {"Direct (Inner) Bottom",  0.0 * M, -5.02 * M,  30},
+                {"Lensed (Inner) Bottom", -5.02 * M, -5.19 * M,  50},
+                {"Photon Ring Bottom",    -5.19 * M, -5.23 * M, 40},
+                {"Lensed (Outer) Bottom", -5.23 * M, -6.17 * M,  50},
+                {"Direct (Outer) Bottom", -6.17 * M, -10.0 * M,  20}
             };
 
             for (const auto& reg : regions) {
@@ -664,64 +678,92 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // ====================================================================
         else if (emission_mode == 1) {
-            std::cout << "\nStarting concentric circle photon tracking...\n";
+            std::cout << "\nStarting concentric circle photon tracking\n";
 
-            // 同心圓參數
-            size_t num_rings = 1;
-            size_t pts_per_ring = 10;
-            double max_radius = 5.5 * M;
-            double dr = max_radius / num_rings;
+            struct RadialRegion {
+                std::string name;
+                double r_start;
+                double r_end;
+                size_t num_rings;
+                size_t pts_per_ring; // 允許不同半徑有不同密度的光子點數
+            };
 
-            for (size_t r_idx = 1; r_idx <= num_rings; ++r_idx) {
-                double current_r = r_idx * dr;
+            // 定義徑向的自適應網格區間 (只需定義正向半徑，角度會自動掃描上下半部)
+            std::vector<RadialRegion> regions = {
+                // 這裡的 2.20 * M 是為了避開直接掉入視界內部的發射點
+                {"Direct (Inner)",  2.20 * M,  5.02 * M,  0,  10},
+                {"Lensed (Inner)",  5.02 * M,  5.19 * M,  0, 10},
 
-                for (size_t p_idx = 0; p_idx < pts_per_ring; ++p_idx) {
-                    double theta = 2.0 * M_PI * p_idx / pts_per_ring;
+                {"Photon Ring",     5.19 * M,  5.23 * M,  0, 10}, // 針對光子環極度加密
 
-                    double y_coord = current_r * std::cos(theta);
-                    double z_coord = current_r * std::sin(theta);
+                // {"Lensed (Outer)",  5.23 * M,  6.17 * M,  10, 10},
 
-                    if (current_r < 2.2 * M) {
-                        continue;
+                // for BH shadow
+                {"Lensed (Outer)",  5.35 * M,  5.36 * M,  8, 20},
+
+                {"Direct (Outer)",  6.17 * M, 10.00 * M,  0,  10}
+            };
+
+            for (const auto& reg : regions) {
+                if (reg.num_rings == 0) continue;
+
+                double dr = (reg.r_end - reg.r_start) / reg.num_rings;
+
+                std::cout << "\nStarting Region [" << reg.name << "] : R from "
+                          << reg.r_start << " to " << reg.r_end
+                          << " (" << reg.num_rings << " rings)\n";
+
+                for (size_t r_idx = 0; r_idx < reg.num_rings; ++r_idx) {
+                    // 取區間的中心點作為當前所在半徑
+                    double current_r = reg.r_start + (r_idx + 0.5) * dr;
+
+                    for (size_t p_idx = 0; p_idx < reg.pts_per_ring; ++p_idx) {
+                        double theta = 2.0 * M_PI * p_idx / reg.pts_per_ring;
+
+                        double y_coord = current_r * std::cos(theta);
+                        double z_coord = current_r * std::sin(theta);
+
+                        PhotonState init_state;
+                        init_state.x[0] = x_launch;
+                        init_state.x[1] = y_coord;
+                        init_state.x[2] = z_coord;
+
+                        // 初始動量垂直射向黑洞
+                        init_state.pi[0] = -1.0000;
+                        init_state.pi[1] = 0.0000;
+                        init_state.pi[2] = 0.0000;
+
+                        enforce_null_condition(init_state,
+                                     target_energy, kerr_space);
+
+                        std::vector<std::vector<double>> trajectory_data;
+                        evolve_photon_rk4(t_start, t_end, dt,
+                                init_state, r_plus, a, get_geometry_callback,
+                                trajectory_data);
+
+                        std::string dataset_name
+                            = "/Trajectory_" + std::to_string(photon_id);
+                        auto& dat_group
+                                = h5_file.insert<h5::Dat>(dataset_name, legend);
+
+                        for (const auto& data_point : trajectory_data) {
+                            dat_group.append(data_point);
+                        }
+                        h5_file.close_current_object();
+
+                        std::cout << "  -> Photon " << photon_id
+                        << " [" << reg.name << "] (Ring R=" << current_r
+                        << ", Pt: " << p_idx
+                        << ") complete. Saved to " << dataset_name << "\n";
+
+                        photon_id++;
                     }
-
-                    PhotonState init_state;
-                    init_state.x[0] = x_launch;
-                    init_state.x[1] = y_coord;
-                    init_state.x[2] = z_coord;
-
-                    init_state.pi[0] = -1.0000;
-                    init_state.pi[1] = 0.0000;
-                    init_state.pi[2] = 0.0000;
-
-                    enforce_null_condition(init_state,
-                                 target_energy, kerr_space);
-
-                    std::vector<std::vector<double>> trajectory_data;
-                    evolve_photon_rk4(t_start, t_end, dt,
-                            init_state, r_plus, a, get_geometry_callback,
-                            trajectory_data);
-
-                    std::string dataset_name
-                        = "/Trajectory_" + std::to_string(photon_id);
-                    auto& dat_group
-                            = h5_file.insert<h5::Dat>(dataset_name, legend);
-
-                    for (const auto& data_point : trajectory_data) {
-                        dat_group.append(data_point);
-                    }
-                    h5_file.close_current_object();
-
-                    std::cout << "  -> Photon "
-                    << photon_id << " (Ring: " << r_idx
-                    << ", Pt: " << p_idx
-                    << ") complete. Saved to " << dataset_name << "\n";
-
-                    photon_id++;
                 }
             }
         }
+        // ====================================================================
         else if (emission_mode == 2) {
             std::cout << "\nStarting Point Source (Star) photon tracking...\n";
 
@@ -788,6 +830,11 @@ int main(int argc, char** argv) {
         }
 
         std::cout << "\nAll " << photon_id << " photons tracking finished.\n";
+
+        // 計時結束
+        auto end_time = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double> elapsed = end_time - start_time;
+        std::cout << "循序執行總耗時: " << elapsed.count() << " 秒\n";
     }
 
     return 0;
