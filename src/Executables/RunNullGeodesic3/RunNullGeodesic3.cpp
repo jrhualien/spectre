@@ -147,7 +147,7 @@ void evolve_photon_rk4(
         }
 
         // ---------------------------------------------------------------------
-        // 核心幾何安全判定：將 Kerr-Schild 座標下的實際 r 值計算移至迴圈開頭
+        // Geometric safety check: compute the exact Kerr-Schild r coordinate
         // ---------------------------------------------------------------------
         double x_coord = current_state.x[0];
         double y_coord = current_state.x[1];
@@ -162,7 +162,8 @@ void evolve_photon_rk4(
                 + 4.0 * a_sq * z_coord * z_coord));
         double current_r = std::sqrt(current_r_sq);
 
-        // 【新增】計算當地觀測者測量到的局部能量 (E_local = alpha * P^0)
+        // Calculate local energy measured by
+        // a Eulerian observer (E_local = \alpha * pˆ0)
         double current_e_local = lapse.get() * current_p0.get();
 
         // 將所有當下數據打包成一個 vector 記錄下來（替換為 current_e_local）
@@ -188,72 +189,75 @@ void evolve_photon_rk4(
                 << std::scientific << current_rel_err_Lz << std::fixed << "\n";
         }
 
-        // 視界攔截機制
-        if (current_r <= r_plus) {
-            std::cout << " 光子已穿過外事件視界 (r = " << current_r
-                      << " <= r+ = " << r_plus << ")，終止積分演化。\n";
+        // Horizon penetration interception mechanism
+       if (current_r <= r_plus) {
+            std::cout << " Photon has crossed the outer event horizon (r = "
+                      << current_r << " <= r+ = " << r_plus
+                      << "), terminating integration.\n";
             break;
         }
 
-        // 第 1 步 (k1)
+        // Step 1: k1 evaluation at the current state
+        // Invocation of the background geometry callback
+        // within the RK4 loop (Substep k1)
         get_geometry_at_x(current_state.x, &lapse, &deriv_lapse
-                            , &shift, &deriv_shift
-                          , &inv_spatial_metric, &deriv_spatial_metric
-                            , &extrinsic_curvature);
+                        , &shift, &deriv_shift
+                        , &inv_spatial_metric, &deriv_spatial_metric
+                        , &extrinsic_curvature);
 
         gr::photon_geodesic_equation_with_constraint(
             make_not_null(&k1_deriv.x), make_not_null(&k1_deriv.pi),
             make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
             current_state.x, current_state.pi,
             lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
-                            , deriv_spatial_metric, extrinsic_curvature
+                        , deriv_spatial_metric, extrinsic_curvature
         );
 
-        // 第 2 步 (k2)
+        // Step 2: k2 evaluation at the intermediate half-step
         update_state(temp_state, current_state
-                                , 0.5 * dt, k1_deriv.x, k1_deriv.pi);
+                        , 0.5 * dt, k1_deriv.x, k1_deriv.pi);
         get_geometry_at_x(temp_state.x, &lapse, &deriv_lapse
                         , &shift, &deriv_shift, &inv_spatial_metric
-                          , &deriv_spatial_metric, &extrinsic_curvature);
+                        , &deriv_spatial_metric, &extrinsic_curvature);
 
         gr::photon_geodesic_equation_with_constraint(
             make_not_null(&k2_deriv.x), make_not_null(&k2_deriv.pi),
             make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
             temp_state.x, temp_state.pi,
             lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
-                            , deriv_spatial_metric, extrinsic_curvature
+                        , deriv_spatial_metric, extrinsic_curvature
         );
 
-        // 第 3 步 (k3)
+        // Step 3: k3 evaluation at the updated half-step
         update_state(temp_state, current_state
-                                , 0.5 * dt, k2_deriv.x, k2_deriv.pi);
+                        , 0.5 * dt, k2_deriv.x, k2_deriv.pi);
         get_geometry_at_x(temp_state.x, &lapse, &deriv_lapse, &shift
-                            , &deriv_shift, &inv_spatial_metric
-                          , &deriv_spatial_metric, &extrinsic_curvature);
+                        , &deriv_shift, &inv_spatial_metric
+                        , &deriv_spatial_metric, &extrinsic_curvature);
 
         gr::photon_geodesic_equation_with_constraint(
             make_not_null(&k3_deriv.x), make_not_null(&k3_deriv.pi),
             make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
             temp_state.x, temp_state.pi,
             lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
-                                , deriv_spatial_metric, extrinsic_curvature
+                        , deriv_spatial_metric, extrinsic_curvature
         );
 
-        // 第 4 步 (k4)
+        // Step 4: k4 evaluation at the full-step
         update_state(temp_state, current_state, dt, k3_deriv.x, k3_deriv.pi);
         get_geometry_at_x(temp_state.x, &lapse, &deriv_lapse, &shift
-                                    , &deriv_shift, &inv_spatial_metric
-                                , &deriv_spatial_metric, &extrinsic_curvature);
+                        , &deriv_shift, &inv_spatial_metric
+                        , &deriv_spatial_metric, &extrinsic_curvature);
 
         gr::photon_geodesic_equation_with_constraint(
             make_not_null(&k4_deriv.x), make_not_null(&k4_deriv.pi),
             make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
             temp_state.x, temp_state.pi,
             lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
-                                , deriv_spatial_metric, extrinsic_curvature
+                        , deriv_spatial_metric, extrinsic_curvature
         );
 
-        // 核心加權更新 (位置與動量步進)
+        // Final weighted update for position and momentum vectors
         for (size_t i = 0; i < Dim; ++i) {
             current_state.x[i]  += (dt / 6.0) * (k1_deriv.x[i]
                     + 2.0 * k2_deriv.x[i]  + 2.0 * k3_deriv.x[i]
@@ -279,10 +283,10 @@ void evolve_photon_rk4(
             make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
             current_state.x, current_state.pi,
             lapse, deriv_lapse, shift, deriv_shift, inv_spatial_metric
-                                , deriv_spatial_metric, extrinsic_curvature
+                        , deriv_spatial_metric, extrinsic_curvature
         );
 
-        // 計算物理守恆量 E 與 Lz
+        // Calculate physical constants of motion E and Lz along the trajectory
         double pi_sq = 0.0;
         double beta_pi = 0.0;
         for (size_t i = 0; i < Dim; ++i) {
@@ -292,12 +296,12 @@ void evolve_photon_rk4(
                         * current_state.pi[i] * current_state.pi[j];
             }
         }
-        // 同樣完美對應 E = \alpha * E_{local} - \beta^i \pi_i
+        // E = \alpha * E_{local} - \beta^i \pi_i
         double true_energy = lapse.get() * std::sqrt(pi_sq) - beta_pi;
         double true_Lz = current_state.x[0] * current_state.pi[1]
                         - current_state.x[1] * current_state.pi[0];
 
-        // 計算相對誤差 (Relative Error)
+        // Compute relative errors with respect to the t=0 baseline values
         double rel_err_energy
                 = std::abs((true_energy - initial_energy) / initial_energy);
         double rel_err_Lz
@@ -332,7 +336,7 @@ void enforce_null_condition(PhotonState& state,
     const auto& inv_spatial_metric
     = get<gr::Tags::InverseSpatialMetric<double, Dim, FrameType>>(init_vars);
 
-    // 計算內積
+    // Calculate inner products and evaluate quadratic coefficients A, B, C
     double pi_sq = 0.0, beta_pi = 0.0;
     for (size_t i = 0; i < Dim; ++i) {
         beta_pi += shift.get(i) * state.pi[i];
@@ -340,14 +344,14 @@ void enforce_null_condition(PhotonState& state,
             pi_sq += inv_spatial_metric.get(i, j) * state.pi[i] * state.pi[j];
         }
     }
-
-    // 解一元二次方程式找 k_factor
     double A = lapse.get() * lapse.get() * pi_sq - beta_pi * beta_pi;
     double B = -2.0 * target_energy * beta_pi;
     double C = -target_energy * target_energy;
+
+    // Solve for the positive root k_factor
     double k_factor = (-B + std::sqrt(B * B - 4.0 * A * C)) / (2.0 * A);
 
-    // 校正動量
+    // Correct initial momentum
     for (size_t i = 0; i < Dim; ++i) {
         state.pi[i] *= k_factor;
     }
@@ -378,7 +382,7 @@ void generate_3d_background_volume(const gr::Solutions::KerrSchild& kerr_space,
     grid_shift_y.reserve(total_points);
     grid_shift_z.reserve(total_points);
 
-    // 定義要向 KerrSchild 提取的變數清單
+    // Define tags required for macroscopic volume visualization
     using volume_tags_list = tmpl::list<
         gr::Tags::Lapse<double>,
         gr::Tags::Shift<double, Dim, FrameType>>;
@@ -391,7 +395,8 @@ void generate_3d_background_volume(const gr::Solutions::KerrSchild& kerr_space,
             for (size_t k = 0; k < N; ++k) {
                 double z = -box_size + k * dx_grid;
 
-                // 打包成 SpECTRE 接受的座標張量
+                // Evaluate geometry at each grid point
+                // and store in pre-allocated arrays
                 tnsr::I<double, Dim, FrameType> coords{{{x, y, z}}};
 
                 // 直接向上面已經建好的 kerr_space 呼叫此座標點的數值
@@ -443,7 +448,7 @@ int main(int argc, char** argv) {
     // 1. 積分與黑洞參數設定
     // =========================================================================
     double t_start = 0.0;
-    double t_end   = 500.0;
+    double t_end   = 100.0;
     double dt      = 0.001;
 
     double black_hole_mass = 1.0;
@@ -532,6 +537,9 @@ int main(int argc, char** argv) {
     // =========================================================================
     // 4. 定義動態重力場幾何解的 Callback 閉包 (光子積分演化必備，保留)
     // =========================================================================
+
+    // Define the callback closure
+    // to query the analytical Kerr-Schild background
     auto get_geometry_callback = [&kerr_space](
         const tnsr::I<DataType, Dim, FrameType>& x,
         Scalar<DataType>* lapse_ptr,
@@ -551,8 +559,11 @@ int main(int argc, char** argv) {
             kerr_solution::DerivSpatialMetric<DataType, FrameType>,
             gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>;
 
+        // Evaluate the analytical Kerr-Schild solution
+        // at the given coordinate point x
         const auto kerr_vars = kerr_space.variables(x, 0.0, full_tags_list{});
 
+        // Extract variables via SpECTRE Tags and assign to destination pointers
         *lapse_ptr = get<gr::Tags::Lapse<DataType>>(kerr_vars);
         *deriv_lapse
             = get<kerr_solution::DerivLapse<DataType, FrameType>>(kerr_vars);
@@ -593,7 +604,7 @@ int main(int argc, char** argv) {
         // 2 -> 點光源模式 (模擬單一恆星，從一個點呈錐狀向黑洞發射)
         // =====================================================================
 
-        int emission_mode = 1;
+        int emission_mode = 0;
 
         // 共同的發射牆 X 座標定錨點 (適用於模式 0 與 1)
         double x_launch = 10.0;
@@ -616,18 +627,18 @@ int main(int argc, char** argv) {
             // 擴充後的對稱發射區間 (從 Y = 10M 一路往下掃描到 Y = -10M)
             std::vector<EmissionRegion> regions = {
                 // --- 上半部 (正 Y 方向) ---
-                {"Direct (Outer) Top",  10.0 * M,  6.17 * M,  20},
-                {"Lensed (Outer) Top",   6.17 * M,  5.23 * M, 50},
-                {"Photon Ring Top",      5.23 * M,  5.19 * M, 40},
-                {"Lensed (Inner) Top",   5.19 * M,  5.02 * M,  50},
-                {"Direct (Inner) Top",   5.02 * M,  0.0 * M,   30},
+                {"Direct (Outer) Top",  10.0 * M,  6.17 * M,  2},
+                {"Lensed (Outer) Top",   6.17 * M,  5.23 * M, 5},
+                {"Photon Ring Top",      5.23 * M,  5.19 * M, 4},
+                {"Lensed (Inner) Top",   5.19 * M,  5.02 * M,  5},
+                {"Direct (Inner) Top",   5.02 * M,  0.0 * M,   3},
 
                 // --- 下半部 (負 Y 方向) ---
-                {"Direct (Inner) Bottom",  0.0 * M, -5.02 * M,  30},
-                {"Lensed (Inner) Bottom", -5.02 * M, -5.19 * M,  50},
-                {"Photon Ring Bottom",    -5.19 * M, -5.23 * M, 40},
-                {"Lensed (Outer) Bottom", -5.23 * M, -6.17 * M,  50},
-                {"Direct (Outer) Bottom", -6.17 * M, -10.0 * M,  20}
+                {"Direct (Inner) Bottom",  0.0 * M, -5.02 * M,  3},
+                {"Lensed (Inner) Bottom", -5.02 * M, -5.19 * M,  5},
+                {"Photon Ring Bottom",    -5.19 * M, -5.23 * M, 4},
+                {"Lensed (Outer) Bottom", -5.23 * M, -6.17 * M,  5},
+                {"Direct (Outer) Bottom", -6.17 * M, -10.0 * M,  2}
             };
 
             for (const auto& reg : regions) {
