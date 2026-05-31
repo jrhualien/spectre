@@ -302,10 +302,16 @@ void evolve_photon_rk4(
                         - current_state.x[1] * current_state.pi[0];
 
         // Compute relative errors with respect to the t=0 baseline values
+        // double rel_err_energy
+        //  = std::abs((true_energy-initial_energy)/(initial_energy+1e-20));
+        // double rel_err_Lz
+        //     = std::abs((true_Lz - initial_Lz) / (initial_Lz + 1e-20));
+
+        // 修改後 (保留正負號的原始誤差)：
         double rel_err_energy
-                = std::abs((true_energy - initial_energy) / initial_energy);
+                = (true_energy - initial_energy) / (initial_energy + 1e-20);
         double rel_err_Lz
-                = std::abs((true_Lz - initial_Lz) / initial_Lz);
+                = (true_Lz - initial_Lz) / (initial_Lz + 1e-20);
 
         // 更新變數，供下一步的 trajectory_data.push_back 記錄使用
         current_rel_err_energy = rel_err_energy;

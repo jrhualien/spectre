@@ -297,10 +297,16 @@ void evolve_photon_rk4(
                         - current_state.x[1] * current_state.pi[0];
 
         // 計算相對誤差 (Relative Error)
+        // double rel_err_energy
+        //         = std::abs((true_energy - initial_energy) / initial_energy);
+        // double rel_err_Lz
+        //         = std::abs((true_Lz - initial_Lz) / initial_Lz);
+
+        // 修改後 (保留正負號的原始誤差)：
         double rel_err_energy
-                = std::abs((true_energy - initial_energy) / initial_energy);
+                = (true_energy - initial_energy) / (initial_energy + 1e-20);
         double rel_err_Lz
-                = std::abs((true_Lz - initial_Lz) / initial_Lz);
+                = (true_Lz - initial_Lz) / (initial_Lz + 1e-20);
 
         // 更新變數，供下一步的 trajectory_data.push_back 記錄使用
         current_rel_err_energy = rel_err_energy;
@@ -318,12 +324,12 @@ void evolve_photon_rk4(
 int main() {
     // 設定高解析度時間步進
     double t_start = 0.0;
-    double t_end   = 20.0;
+    double t_end   = 100.0;
     double dt      = 0.001;
 
     // 設定黑洞物理參數 (Kerr-Schild 背景)
     double black_hole_mass = 1.0;
-    std::array<double, 3> black_hole_spin = {{0.0, 0.0, 0.0}};
+    std::array<double, 3> black_hole_spin = {{0.0, 0.0, 0.7}};
     std::array<double, 3> black_hole_center = {{0.0, 0.0, 0.0}};
 
     using kerr_solution = gr::Solutions::KerrSchild;
@@ -350,13 +356,13 @@ int main() {
 
     PhotonState init_state;
     // 1. 將光子放在 x = 6.0M 處，這遠大於視界，絕對不會被誤殺
-    init_state.x[0] = 2.8611129*1.5;
-    init_state.x[1] = 0.000000;
+    init_state.x[0] = 10.000000;
+    init_state.x[1] = 5.20*M;
     init_state.x[2] = 0.000000;
 
     // 2. 給定前進方向：我們讓它稍微往內切 (-0.4)，同時帶有強烈的切向繞轉動量 (1.0)
-    init_state.pi[0] =  0.0000; // \Pi_x < 0，代表光子一開始會一邊向黑洞靠近
-    init_state.pi[1] =  1.0000; // \Pi_y > 0，提供足夠的角動量讓它在近處繞行
+    init_state.pi[0] =  -1.0000; // \Pi_x < 0，代表光子一開始會一邊向黑洞靠近
+    init_state.pi[1] =  0.0000; // \Pi_y > 0，提供足夠的角動量讓它在近處繞行
     init_state.pi[2] =  0.000000; // \Pi_z = 0，鎖定在赤道面
 
     // =========================================================================
@@ -527,6 +533,18 @@ int main() {
              "saved to /Trajectory in " << h5_filename << std::endl;
 
     // 【關鍵修正】：關閉目前的 /Trajectory 物件，讓後面的程式可以開啟新的物件
+    h5_file.close_current_object();
+
+    // =========================================================================
+    // 【新增區塊】輸出黑洞參數到 HDF5 (/BlackHoleParameters.dat)
+    // =========================================================================
+    std::cout << "Writing Black Hole Parameters to HDF5..." << std::endl;
+
+    auto& param_group = h5_file.insert<h5::Dat>("/BlackHoleParameters",
+        std::vector<std::string>{"Mass", "Spin", "Horizon_r_plus"});
+
+    param_group.append(std::vector<double>{M, a, r_plus});
+
     h5_file.close_current_object();
 
     // =========================================================================
