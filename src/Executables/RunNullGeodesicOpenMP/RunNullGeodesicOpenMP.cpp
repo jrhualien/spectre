@@ -1,11 +1,15 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
-// Multiple Photons with OpenMP
-// make -j8 RunNullGeodesic3
-// $SPECTRE_HOME/build_release/bin/RunNullGeodesic3
-// rm -f RunNullGeodesic_Multi.h5
-// && $SPECTRE_HOME/build_release/bin/RunNullGeodesic3
+// ============================================================================
+// 0. 多光子模擬（使用 OpenMP）
+
+// make -j8 RunNullGeodesicOpenMP
+// $SPECTRE_HOME/build_release/bin/RunNullGeodesicOpenMP
+// rm -f RunNullGeodesicOpenMP_Multi.h5
+// && $SPECTRE_HOME/build_release/bin/RunNullGeodesicOpenMP
+// ============================================================================
+
 #include <cstddef>
 #include <cmath>
 #include <iostream>
@@ -466,7 +470,7 @@ int main(int argc, char** argv) {
     // 1. 積分與黑洞參數設定
     // =========================================================================
     double t_start = 0.0;
-    double t_end   = 100.0;
+    double t_end   = 60.0;
     double dt      = 0.001;
 
     double black_hole_mass = 1.0;
@@ -526,7 +530,7 @@ int main(int argc, char** argv) {
               << (RUN_PHOTONS ? "TRUE" : "FALSE") << "\n";
     std::cout << "=========================================================\n";
 
-    const std::string h5_filename = "RunNullGeodesic_Multi.h5";
+    const std::string h5_filename = "RunNullGeodesicOpenMP_Multi.h5";
     h5::H5File<h5::AccessType::ReadWrite> h5_file(h5_filename);
 
     // 儲存黑洞參數

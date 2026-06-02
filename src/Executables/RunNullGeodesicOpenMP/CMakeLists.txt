@@ -2,11 +2,11 @@
 # See LICENSE.txt for details.
 
 # 1. 定義執行檔名稱
-set(EXECUTABLE RunNullGeodesic3)
+set(EXECUTABLE RunNullGeodesicOpenMP)
 
 # 2. 定義源文件列表
 set(EXECUTABLE_SOURCES
-  RunNullGeodesic3.cpp
+  RunNullGeodesicOpenMP.cpp
 )
 
 # 3. 加入執行檔編譯目標
