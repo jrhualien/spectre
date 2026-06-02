@@ -3,6 +3,9 @@
 
 // ============================================================================
 // 0. 多光子模擬（使用 OpenMP）
+// 為了解決我們先前不斷強調的 I/O 寫入衝突 (Race Condition)，我們必須揚棄「算完一個光子就
+// 立刻寫入檔案」的傳統做法。在 OpenMP 的世界裡，最佳實踐是採用「兩階段處理法
+// (Two-Phase Processing)」：先在記憶體中平行計算，最後再循序寫入硬碟。
 
 // make -j8 RunNullGeodesicOpenMP
 // $SPECTRE_HOME/build_release/bin/RunNullGeodesicOpenMP
@@ -37,6 +40,9 @@
 #include "IO/H5/File.hpp"
 #include "IO/H5/Dat.hpp"
 #include "IO/H5/AccessType.hpp"
+
+// 引入 OpenMP
+#include <omp.h>
 
 using DataType = double;
 constexpr size_t Dim = 3;
@@ -85,6 +91,9 @@ void evolve_photon_rk4(
     double t = start_time;
     PhotonState current_state = init_state;
 
+    // 設置為 false 時，完全關閉逐點印出以追求極致效能
+    bool ENABLE_LOG = false;
+
     PhotonState k1_deriv, k2_deriv, k3_deriv, k4_deriv;
     PhotonState temp_state;
 
@@ -119,11 +128,13 @@ void evolve_photon_rk4(
     double initial_Lz
     = init_state.x[0] * init_state.pi[1] - init_state.x[1] * init_state.pi[0];
 
-    std::cout << "=========================================================\n";
-    std::cout << " 開始純 C++ 零測地線 RK4 軌跡積分演化 \n";
-    std::cout << " 基準初始能量 (E) : " << initial_energy << "\n";
-    std::cout << " 基準初始角動量 (Lz): " << initial_Lz << "\n";
-    std::cout << "=========================================================\n";
+    if (ENABLE_LOG) {
+        std::cout << "==============================================\n";
+        std::cout << " 開始純 C++ 零測地線 RK4 軌跡積分演化 \n";
+        std::cout << " 基準初始能量 (E) : " << initial_energy << "\n";
+        std::cout << " 基準初始角動量 (Lz): " << initial_Lz << "\n";
+        std::cout << "==============================================\n";
+    }
 
     std::cout.setf(std::ios::fixed);
     std::cout.precision(6);
@@ -179,27 +190,32 @@ void evolve_photon_rk4(
             current_r, lapse.get(), shift.get(0), shift.get(1), shift.get(2)
         });
 
-        // 完整觀測數據每隔一定步數輸出
-        if (std::fmod(t + 1e-9, 0.05) < dt) {
-            std::cout << "Time: " << t
-                      << " | Pos: (" << current_state.x[0] << ", "
-                                     << current_state.x[1] << ", "
-                                     << current_state.x[2] << ")"
-                      << " | Kerr_r: " << current_r
-                      << " | E RelErr: "
-                      << std::scientific << current_rel_err_energy
-                      << " | Lz RelErr: "
-                      << std::scientific << current_rel_err_Lz
-                      << " | Null N: "
-                      << std::scientific << current_null_N
-                      << std::fixed << "\n";
+        // 用 if 條件控制是否印出
+        if (ENABLE_LOG) {
+            // 完整觀測數據每隔一定步數輸出
+            if (std::fmod(t + 1e-9, 0.05) < dt) {
+                std::cout << "Time: " << t
+                        << " | Pos: (" << current_state.x[0] << ", "
+                                        << current_state.x[1] << ", "
+                                        << current_state.x[2] << ")"
+                        << " | Kerr_r: " << current_r
+                        << " | E RelErr: "
+                        << std::scientific << current_rel_err_energy
+                        << " | Lz RelErr: "
+                        << std::scientific << current_rel_err_Lz
+                        << " | Null N: "
+                        << std::scientific << current_null_N
+                        << std::fixed << "\n";
+            }
         }
 
         // Horizon penetration interception mechanism
        if (current_r <= r_plus) {
-            std::cout << " Photon has crossed the outer event horizon (r = "
-                      << current_r << " <= r+ = " << r_plus
-                      << "), terminating integration.\n";
+            if (ENABLE_LOG) {
+                std::cout << " Photon has crossed the outer event horizon (r = "
+                        << current_r << " <= r+ = " << r_plus
+                        << "), terminating integration.\n";
+            }
             break;
         }
 
@@ -310,11 +326,11 @@ void evolve_photon_rk4(
         double rel_err_Lz
                 = (true_Lz - initial_Lz) / (initial_Lz + 1e-20);
 
-        // =====================================================================
+        // ====================================================
         // 【新增】計算獨立的 Null Condition 殘差 N(t)
         // 使用初始恆定能量 (initial_energy) 來構造純粹的檢驗指標
         // N(t) = pi_sq - (E_init + beta_pi)^2 / alpha^2
-        // =====================================================================
+        // ====================================================
         current_null_N = pi_sq
         - std::pow(initial_energy + beta_pi, 2) / (lapse.get() * lapse.get());
 
@@ -322,9 +338,13 @@ void evolve_photon_rk4(
         current_rel_err_energy = rel_err_energy;
         current_rel_err_Lz = rel_err_Lz;
     }
-    std::cout << "=========================================================\n";
-    std::cout << " 模擬完成！\n";
-    std::cout << "=========================================================\n";
+
+    if (ENABLE_LOG) {
+        std::cout << "===============================================\n";
+        std::cout << " 模擬完成！\n";
+        std::cout << "===============================================\n";
+    }
+
 }
 
 // ============================================================================
@@ -371,7 +391,7 @@ void enforce_null_condition(PhotonState& state,
 // ============================================================================
 void generate_3d_background_volume(const gr::Solutions::KerrSchild& kerr_space,
                 h5::H5File<h5::AccessType::ReadWrite>& h5_file) {
-    std::cout << "\nCalculating 3D Background Volume..." << std::endl;
+    std::cout << "Calculating 3D Background Volume..." << std::endl;
 
     size_t N = 50;
     double box_size = 10.0;
@@ -437,7 +457,7 @@ void generate_3d_background_volume(const gr::Solutions::KerrSchild& kerr_space,
     }
 
     h5_file.close_current_object();
-    std::cout << "# Background Volume generation complete."
+    std::cout << ">> Background Volume generation complete."
               << std::endl;
 }
 
@@ -462,9 +482,21 @@ double compute_b_crit(double M, double a, bool prograde) {
     // 順行回傳正值 (y>0)，逆行回傳負值 (y<0)
     return num / den;
 }
+
+
 // ============================================================================
 // 3. 主程式進入點
 // ============================================================================
+
+// 定義光子任務包 (用於 OpenMP 兩階段處理)
+struct PhotonTask {
+    size_t id;
+    std::string dataset_name;
+    std::string log_message;
+    PhotonState init_state;
+    std::vector<std::vector<DataType>> trajectory_data;
+};
+
 int main(int argc, char** argv) {
     // =========================================================================
     // 1. 積分與黑洞參數設定
@@ -489,10 +521,10 @@ int main(int argc, char** argv) {
     double r_plus = M + std::sqrt(M * M - a * a);
 
     std::cout << "=========================================================\n";
-    std::cout << "--- 黑洞物理特徵與視界參數 ---\n";
-    std::cout << "Mass (M)        : " << M << "\n";
-    std::cout << "Spin Param (a)  : " << a << "\n";
-    std::cout << "Event Horizon r+: " << r_plus << "\n";
+    std::cout << "黑洞物理特徵與視界參數: \n";
+    std::cout << "  Mass (M)         : " << M << "\n";
+    std::cout << "  pin Param (a)    : " << a << "\n";
+    std::cout << "  Event Horizon r+ : " << r_plus << "\n";
     std::cout << "=========================================================\n";
 
     // =========================================================================
@@ -522,7 +554,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "=========================================================\n";
     std::cout << "Simulation Flags:\n";
     std::cout << "  RUN_BACKGROUND : "
               << (RUN_BACKGROUND ? "TRUE" : "FALSE") << "\n";
@@ -584,9 +615,9 @@ get<kerr_solution::DerivSpatialMetric<DataType, FrameType>>(kerr_vars);
 get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
     };
 
-    // =========================================================================
+    // ===============================================================
     // 5. 多光子循序演化迴圈
-    // =========================================================================
+    // ===============================================================
     if (RUN_PHOTONS) {
         auto start_time = std::chrono::high_resolution_clock::now();
 
@@ -599,279 +630,223 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
             "Lapse", "ShiftX", "ShiftY", "ShiftZ"
         };
 
-        // =====================================================================
+        // ==========================================================
         // 模式切換開關 (升級為整數選擇)
         // 0 -> 直角座標模式 (直線陣列平行發射 - 適應性網格加細 AMR)
         // 1 -> 極座標模式 (同心圓平行發射牆)
         // 2 -> 點光源模式 (模擬單一恆星，從一個點呈錐狀向黑洞發射)
-        // =====================================================================
+        // ===========================================================
 
+        // 建立全域任務清單
+        std::vector<PhotonTask> tasks;
         size_t photon_id = 1;
         int emission_mode = 0;
 
         // 共同的發射牆 X 座標定錨點 (適用於模式 0 與 1)
         double x_launch = 10.0;
 
+        std::cout << "===============================================\n";
+        std::cout << "[Phase 1] 收集光子發射任務...\n";
+
         if (emission_mode == 0) {
-            std::cout << "\nStarting Cartesian line photon tracking\n";
-            struct EmissionRegion {
-                std::string name;
-                double y_start;
-                double y_end;
-                size_t num_photons;
-            };
             double z_constant = 0.0;
-            // =====================================
-            // 動態計算靶心位置 (Shadow Boundaries)
-            // =====================================
-            double b_pro = compute_b_crit(M, a, true);  // 順行側靶心 (例如: +3.558M)
-            double b_ret = compute_b_crit(M, a, false); // 逆行側靶心 (例如: -6.488M)
+            double b_pro = compute_b_crit(M, a, true);
+            double b_ret = compute_b_crit(M, a, false);
+            double w_ring = 0.02 * M, w_lens_in
+                    = 0.20 * M, w_lens_out = 1.00 * M, y_max = 10.0 * M;
 
-            std::cout << ">> Evaluated Prograde Shadow Edge   (y > 0): "
-                      << b_pro << " M\n";
-            std::cout << ">> Evaluated Retrograde Shadow Edge (y < 0): "
-                      << b_ret << " M\n";
-
-            // =======================================
-            // 設定自適應網格的偏移量 (相對於靶心)
-            // =======================================
-            double w_ring    = 0.02 * M;  // 光子環極高解析度捕捉區 (靶心 ±0.02M)
-            double w_lens_in = 0.20 * M;  // 內部強透鏡區 (靶心 ±0.20M)
-            double w_lens_out= 1.00 * M;  // 外部弱透鏡區 (靶心 ±1.00M)
-            double y_max     = 10.0 * M;  // 總發射範圍邊界
-
-            // 陣列按照 y_start 從正到負的順序排列 (掃描線從上到下)
+            struct EmissionRegion { std::string name;
+                    double y_start; double y_end; size_t num_photons; };
             std::vector<EmissionRegion> regions = {
-                // ----------------------------------------
-                // 上半部 (y > 0)：順行側 Prograde Side
-                // ----------------------------------------
                 {"Direct (Outer) Prograde",
-                 y_max,              b_pro + w_lens_out, 2},
+                        y_max, b_pro + w_lens_out, 2},
                 {"Lensed (Outer) Prograde",
-                 b_pro + w_lens_out, b_pro + w_ring,     5},
+                        b_pro + w_lens_out, b_pro + w_ring, 5},
                 {"Photon Ring Prograde",
-                 b_pro + w_ring,     b_pro - w_ring,     4},
+                        b_pro + w_ring, b_pro - w_ring, 4},
                 {"Lensed (Inner) Prograde",
-                 b_pro - w_ring,     b_pro - w_lens_in,  5},
+                        b_pro - w_ring, b_pro - w_lens_in, 5},
                 {"Direct (Inner) Prograde",
-                 b_pro - w_lens_in,  0.0,                3},
-
-                // -----------------------------------------
-                // 下半部 (y < 0)：逆行側 Retrograde Side
-                // -----------------------------------------
+                        b_pro - w_lens_in, 0.0, 3},
                 {"Direct (Inner) Retrograde",
-                    0.0,               b_ret + w_lens_in,  3},
+                        0.0, b_ret + w_lens_in, 3},
                 {"Lensed (Inner) Retrograde",
-                    b_ret + w_lens_in, b_ret + w_ring,     5},
+                        b_ret + w_lens_in, b_ret + w_ring, 5},
                 {"Photon Ring Retrograde",
-                    b_ret + w_ring,    b_ret - w_ring,     4},
+                        b_ret + w_ring, b_ret - w_ring, 4},
                 {"Lensed (Outer) Retrograde",
-                    b_ret - w_ring,    b_ret - w_lens_out, 5},
-                {"Direct (Outer) Retrograde",
-                    b_ret - w_lens_out, -y_max,            2}
+                        b_ret - w_ring, b_ret - w_lens_out, 5},
+                {"Direct (Outer) Retrograde", b_ret - w_lens_out, -y_max, 2}
             };
+
             for (const auto& reg : regions) {
                 if (reg.num_photons == 0) continue;
                 double dy = (reg.y_end - reg.y_start) / reg.num_photons;
-                std::cout << "\nStarting Region [" << reg.name << "] : Y from "
-                          << reg.y_start << " to " << reg.y_end
-                          << " (" << reg.num_photons << " photons)\n";
-
                 for (size_t p_idx = 0; p_idx < reg.num_photons; ++p_idx) {
                     double current_y = reg.y_start + (p_idx + 0.5) * dy;
 
-                    PhotonState init_state;
-                    init_state.x[0] = x_launch;
-                    init_state.x[1] = current_y;
-                    init_state.x[2] = z_constant;
-                    init_state.pi[0] = -1.0000;
-                    init_state.pi[1] = 0.0000;
-                    init_state.pi[2] = 0.0000;
-
-                    enforce_null_condition(init_state,
-                            target_energy, kerr_space);
-
-                    std::vector<std::vector<double>> trajectory_data;
-                    evolve_photon_rk4(t_start, t_end, dt,
-                            init_state, r_plus, a, get_geometry_callback,
-                            trajectory_data);
-
-                    std::string dataset_name
+                    PhotonTask task;
+                    task.id = photon_id;
+                    task.dataset_name
                         = "/Trajectory_" + std::to_string(photon_id);
-                    auto& dat_group
-                        = h5_file.insert<h5::Dat>(dataset_name, legend);
-                    for (const auto& data_point : trajectory_data) {
-                        dat_group.append(data_point);
-                    }
-                    h5_file.close_current_object();
+                    task.log_message
+                        = "  -> Photon " + std::to_string(photon_id)
+                        + " [" + reg.name + "] (Y="
+                        + std::to_string(current_y) + ") complete.";
 
-                    std::cout << "  -> Photon " << photon_id
-                    << " [" << reg.name << "] (Pt: " << p_idx
-                    << ", Y=" << current_y
-                    << ") complete. Saved to " << dataset_name << "\n";
+                    task.init_state.x[0] = x_launch;
+                    task.init_state.x[1] = current_y;
+                    task.init_state.x[2] = z_constant;
+                    task.init_state.pi[0] = -1.0;
+                    task.init_state.pi[1] = 0.0;
+                    task.init_state.pi[2] = 0.0;
+
+                    tasks.push_back(std::move(task));
                     photon_id++;
                 }
             }
-        }
-        // ====================================================================
-        else if (emission_mode == 1) {
-            std::cout << "\nStarting concentric circle photon tracking\n";
-
-            struct RadialRegion {
-                std::string name;
-                double r_start;
-                double r_end;
-                size_t num_rings;
-                size_t pts_per_ring; // 允許不同半徑有不同密度的光子點數
-            };
-
-            // 定義徑向的自適應網格區間 (只需定義正向半徑，角度會自動掃描上下半部)
+        } else if (emission_mode == 1) {
+            struct RadialRegion { std::string name;
+                double r_start; double r_end;
+                size_t num_rings; size_t pts_per_ring; };
             std::vector<RadialRegion> regions = {
-                // 這裡的 2.20 * M 是為了避開直接掉入視界內部的發射點
-                {"Direct (Inner)",  2.20 * M,  5.02 * M,  5,  10},
+                {"Direct (Inner)",  2.20 * M,  5.02 * M,  5, 10},
                 {"Lensed (Inner)",  5.02 * M,  5.19 * M,  5, 10},
-
-                {"Photon Ring",     5.19 * M,  5.23 * M,  5, 10}, // 針對光子環極度加密
-
-                // {"Lensed (Outer)",  5.23 * M,  6.17 * M,  10, 10},
-
-                // for BH shadow
+                {"Photon Ring",     5.19 * M,  5.23 * M,  5, 10},
                 {"Lensed (Outer)",  5.35 * M,  5.36 * M,  5, 20},
-
-                {"Direct (Outer)",  6.17 * M, 10.00 * M,  5,  10}
+                {"Direct (Outer)",  6.17 * M, 10.00 * M,  5, 10}
             };
 
             for (const auto& reg : regions) {
                 if (reg.num_rings == 0) continue;
-
                 double dr = (reg.r_end - reg.r_start) / reg.num_rings;
-
-                std::cout << "\nStarting Region [" << reg.name << "] : R from "
-                          << reg.r_start << " to " << reg.r_end
-                          << " (" << reg.num_rings << " rings)\n";
-
                 for (size_t r_idx = 0; r_idx < reg.num_rings; ++r_idx) {
-                    // 取區間的中心點作為當前所在半徑
                     double current_r = reg.r_start + (r_idx + 0.5) * dr;
-
                     for (size_t p_idx = 0; p_idx < reg.pts_per_ring; ++p_idx) {
                         double theta = 2.0 * M_PI * p_idx / reg.pts_per_ring;
+                        PhotonTask task;
+                        task.id = photon_id;
+                        task.dataset_name
+                            = "/Trajectory_"
+                            + std::to_string(photon_id);
+                        task.log_message
+                            = "  -> Photon " + std::to_string(photon_id)
+                            + " [" + reg.name + "] (Ring R="
+                            + std::to_string(current_r)
+                            + ") complete.";
 
-                        double y_coord = current_r * std::cos(theta);
-                        double z_coord = current_r * std::sin(theta);
+                        task.init_state.x[0] = x_launch;
+                        task.init_state.x[1] = current_r * std::cos(theta);
+                        task.init_state.x[2] = current_r * std::sin(theta);
+                        task.init_state.pi[0] = -1.0;
+                        task.init_state.pi[1] = 0.0;
+                        task.init_state.pi[2] = 0.0;
 
-                        PhotonState init_state;
-                        init_state.x[0] = x_launch;
-                        init_state.x[1] = y_coord;
-                        init_state.x[2] = z_coord;
-
-                        // 初始動量垂直射向黑洞
-                        init_state.pi[0] = -1.0000;
-                        init_state.pi[1] = 0.0000;
-                        init_state.pi[2] = 0.0000;
-
-                        enforce_null_condition(init_state,
-                                     target_energy, kerr_space);
-
-                        std::vector<std::vector<double>> trajectory_data;
-                        evolve_photon_rk4(t_start, t_end, dt,
-                                init_state, r_plus, a, get_geometry_callback,
-                                trajectory_data);
-
-                        std::string dataset_name
-                            = "/Trajectory_" + std::to_string(photon_id);
-                        auto& dat_group
-                                = h5_file.insert<h5::Dat>(dataset_name, legend);
-
-                        for (const auto& data_point : trajectory_data) {
-                            dat_group.append(data_point);
-                        }
-                        h5_file.close_current_object();
-
-                        std::cout << "  -> Photon " << photon_id
-                        << " [" << reg.name << "] (Ring R=" << current_r
-                        << ", Pt: " << p_idx
-                        << ") complete. Saved to " << dataset_name << "\n";
-
+                        tasks.push_back(std::move(task));
                         photon_id++;
                     }
                 }
             }
-        }
-        // ====================================================================
-        else if (emission_mode == 2) {
-            std::cout << "\nStarting Point Source (Star) photon tracking...\n";
-
-            // 點光源（恆星）的空間座標
-            double x_star = 10.0;
-            double y_star = 0.0 * M;
-            double z_star = 0.0 * M;
-
-            // 光錐發射參數
-            // 恆星向四面八方發光，但我們只模擬朝向黑洞發射的「一個圓錐角」範圍內的光子
-            size_t num_cone_rings = 5;         // 錐體展開的圈數
-            size_t pts_per_ring = 10;           // 每一圈的放射光束數量
-            // 設定你想要的度數 (人類直覺)
-            double cone_angle_degrees = 120.0;
-            // 讓 C++ 自動換算成弧度 (給電腦計算用)
-            double max_cone_angle = cone_angle_degrees * (M_PI / 180.0);
+        } else if (emission_mode == 2) {
+            double x_star = 10.0, y_star = 0.0, z_star = 0.0;
+            size_t num_cone_rings = 5, pts_per_ring = 10;
+            double max_cone_angle = 120.0 * (M_PI / 180.0);
             double d_angle = max_cone_angle / num_cone_rings;
 
             for (size_t r_idx = 1; r_idx <= num_cone_rings; ++r_idx) {
-                double current_theta = r_idx * d_angle; // 偏離 -X 軸的角度
-
+                double current_theta = r_idx * d_angle;
                 for (size_t p_idx = 0; p_idx < pts_per_ring; ++p_idx) {
-                    // 圓周方向的方位角
                     double phi = 2.0 * M_PI * p_idx / pts_per_ring;
-
-                    PhotonState init_state;
-                    // 所有光子都從恆星座標 (x_star, y_star, z_star) 誕生
-                    init_state.x[0] = x_star;
-                    init_state.x[1] = y_star;
-                    init_state.x[2] = z_star;
-
-                    // 動量呈圓錐狀散開 (主要朝向 -X 方向)
-                    // 球座標轉換至動量空間
-                    init_state.pi[0] = -std::cos(current_theta);
-                    init_state.pi[1] = std::sin(current_theta) * std::cos(phi);
-                    init_state.pi[2] = std::sin(current_theta) * std::sin(phi);
-
-                    // 校正長度使其符合 null condition
-                    enforce_null_condition(init_state,
-                                     target_energy, kerr_space);
-
-                    std::vector<std::vector<double>> trajectory_data;
-                    evolve_photon_rk4(t_start, t_end, dt,
-                            init_state, r_plus, a, get_geometry_callback,
-                            trajectory_data);
-
-                    std::string dataset_name
-                            = "/Trajectory_" + std::to_string(photon_id);
-                    auto& dat_group
-                            = h5_file.insert<h5::Dat>(dataset_name, legend);
-
-                    for (const auto& data_point : trajectory_data) {
-                        dat_group.append(data_point);
-                    }
-                    h5_file.close_current_object();
-
-                    std::cout << "  -> Photon "
-                              << photon_id << " (Cone Ring: " << r_idx
-                              << ", Pt: " << p_idx <<
-                              ") complete. Saved to " << dataset_name << "\n";
-
+                    PhotonTask task;
+                    task.id = photon_id;
+                    task.dataset_name
+                        = "/Trajectory_" + std::to_string(photon_id);
+                    task.log_message
+                        = "  -> Photon " + std::to_string(photon_id)
+                        + " (Cone Ring: "
+                        + std::to_string(r_idx) + ") complete.";
+                    task.init_state.x[0] = x_star;
+                    task.init_state.x[1] = y_star;
+                    task.init_state.x[2] = z_star;
+                    task.init_state.pi[0] = -std::cos(current_theta);
+                    task.init_state.pi[1]
+                        = std::sin(current_theta) * std::cos(phi);
+                    task.init_state.pi[2]
+                        = std::sin(current_theta) * std::sin(phi);
+                    tasks.push_back(std::move(task));
                     photon_id++;
                 }
             }
         }
 
-        std::cout << "\nAll " << photon_id - 1
-                  << " photons tracking finished.\n";
+        std::cout << "總共收集了 " << tasks.size() << " 個光子演化任務。\n";
 
-        // 計時結束
-        auto end_time = std::chrono::high_resolution_clock::now();
-        std::chrono::duration<double> elapsed = end_time - start_time;
-        std::cout << "循序執行總耗時: " << elapsed.count() << " 秒\n";
+        // 記錄 Phase 1 (任務收集) 結束時間
+        auto end_phase1_time = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double> elapsed_phase1
+                  = end_phase1_time - start_time;
+        std::cout << ">> Phase 1 (任務收集) 耗時: "
+                  << elapsed_phase1.count() << " 秒\n";
+
+        // =====================================================================
+        // [Phase 2] 平行運算階段
+        // =====================================================================
+        std::cout << "\n[Phase 2] 啟動 OpenMP 核心平行演化 (Threads: "
+                  << omp_get_max_threads() << ")...\n";
+
+        #pragma omp parallel for schedule(dynamic)
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            // 在平行區塊內部，針對各別光子校正初始動量
+            enforce_null_condition(tasks[i].init_state,
+                             target_energy, kerr_space);
+
+            // 執行 RK4 演化，並將結果存入 task 中專屬的 trajectory_data 陣列
+            evolve_photon_rk4(t_start, t_end, dt,
+                              tasks[i].init_state, r_plus, a,
+                              get_geometry_callback,
+                              tasks[i].trajectory_data);
+        }
+
+        // 記錄 Phase 2 (平行計算) 結束時間
+        auto end_phase2_time = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double> elapsed_phase2
+                = end_phase2_time - end_phase1_time;
+        std::cout << ">> Phase 2 (OpenMP 平行計算) 耗時: "
+                  << elapsed_phase2.count() << " 秒\n";
+
+        // ==========================================================
+        // [Phase 3] 循序寫入 HDF5 檔案
+        // ==========================================================
+        std::cout << "\n[Phase 3] 平行運算完成，開始將資料循序寫入 HDF5...\n";
+
+        for (const auto& task : tasks) {
+            auto& dat_group
+                = h5_file.insert<h5::Dat>(task.dataset_name, legend);
+            for (const auto& data_point : task.trajectory_data) {
+                dat_group.append(data_point);
+            }
+            h5_file.close_current_object();
+        }
+
+        std::cout << ">> 所有 " << tasks.size() << " 條光子測地線資料寫入完畢！\n";
+
+        // 【新增】記錄 Phase 3 (I/O 寫入) 結束時間，並結算所有耗時
+        auto end_phase3_time = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double> elapsed_phase3
+            = end_phase3_time - end_phase2_time;
+        std::chrono::duration<double> elapsed_total
+            = end_phase3_time - start_time;
+
+        std::cout << "========================================\n";
+        std::cout << ">> Phase 1 (任務收集) 耗時    : "
+                  << elapsed_phase1.count() << " 秒\n";
+        std::cout << ">> Phase 2 (平行計算) 耗時    : "
+                  << elapsed_phase2.count() << " 秒\n";
+        std::cout << ">> Phase 3 (HDF5 寫入) 耗時   : "
+                  << elapsed_phase3.count() << " 秒\n";
+        std::cout << ">> OpenMP 執行總耗時          : "
+                  << elapsed_total.count() << " 秒\n";
+        std::cout << "========================================\n";
     }
 
     return 0;
