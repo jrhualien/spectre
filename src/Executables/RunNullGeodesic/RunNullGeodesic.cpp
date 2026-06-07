@@ -1,9 +1,65 @@
 // Distributed under the MIT License.
 // See LICENSE.txt for details.
 
-// ============================================================================
-// 0. 多光子模擬
+/**
+ * @file RunNullGeodesic3.cpp
+ * @brief Multi-Photon Null Geodesic Integrator in Kerr-Schild Spacetimes
+ *
+ * @description
+ * This program simulates the scattering and propagation of massless particles
+ * (photons) around a rotating black hole using a 4th-order Runge-Kutta (RK4)
+ * numerical integrator. It is designed to operate on analytically prescribed
+ * Kerr-Schild backgrounds within the SpECTRE numerical relativity
+ * infrastructure.
+ *
+ * The module specializes in resolving extreme geometric optics, such as the
+ * formation of asymmetric photon rings and gravitational lensing caustics
+ * induced by the Lense-Thirring effect (frame-dragging).
+ *
+ * @features
+ * - Two-Phase Processing Architecture:
+ * Decouples pure mathematical integration
+ * (Phase 1: In-memory computation) from disk I/O operations (Phase 2: HDF5
+ * Serialization) to maximize runtime efficiency and enable accurate performance
+ * benchmarking.
+ *
+ * - Automated Adaptive Mesh Emission:
+ * Dynamically calculates the exact prograde and retrograde critical
+ * impact parameters (shadow boundaries, b_crit) to automatically
+ * focus computational resolution on the ultra-narrow photon ring
+ * regions, regardless of the black hole's spin parameter (a).
+ *
+ * - Multiple Emission Modes:
+ * (0) Cartesian line scanning(for cross-sectional shadow profiling).
+ * (1) Concentric Polar arrays
+ *     (for mapping lensing topology and Einstein rings).
+ * (2) Point Source Cone (for simulating stellar sources and caustic focusing).
+ *
+ * - Strict Conservation Monitoring:
+ * Continuously tracks and logs the
+ * asymptotic energy (E), axial angular momentum (L_z), and dynamically
+ * evaluates the Hamiltonian null-condition residual (N = g_{mu nu} p^mu p^nu)
+ * to quantify geometric amplification and numerical drift.
+ *
+ * - HDF5 Serialization:** Outputs structured trajectory data, local energy
+ * measurements, and 3D background volume metrics for post-processing and
+ * phenomenological visualization.
+ *
+ * @usage
+ * Compile with OpenMP enabled for parallel photon processing:
+ * $ make -j8 RunNullGeodesic
+ *
+ * Execution flags:
+ * --run-bg       : Generate 3D background metric volume to HDF5.
+ * --skip-photons : Skip ray-tracing and only generate background data.
+ *
+ * Example:
+ * $ rm -f RunNullGeodesic_Multi.h5 && \
+ * $SPECTRE_HOME/build_release/bin/RunNullGeodesic
+ */
 
+// ============================================================================
+// at (env) (base) build_release %
 // make -j8 RunNullGeodesic
 // $SPECTRE_HOME/build_release/bin/RunNullGeodesic
 // rm -f RunNullGeodesic_Multi.h5
@@ -17,23 +73,19 @@
 #include <functional>
 #include <iomanip>
 #include <chrono>
-
-// SpECTRE 核心與張量基礎設施
+// Spectre core and tensor infrastructure
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Tensor/TypeAliases.hpp"
 #include "Utilities/Gsl.hpp"
 #include "Utilities/MakeWithValue.hpp"
 #include "Utilities/TMPL.hpp"
-
-// 引入通用相對論標籤 (Tags)
+// Tags
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
-// 時空幾何解析解（Kerr-Schild ）
+// Kerr-Schild solution
 #include "PointwiseFunctions/AnalyticSolutions/GeneralRelativity/KerrSchild.hpp"
-
-// 零測地線 RHS 方程
+// null geodesic equation RHS
 #include "PointwiseFunctions/GeneralRelativity/NullGeodesic.hpp"
-
-// 引入 H5 輸出所需的標頭檔
+// H5
 #include "IO/H5/File.hpp"
 #include "IO/H5/Dat.hpp"
 #include "IO/H5/AccessType.hpp"
@@ -43,7 +95,7 @@ constexpr size_t Dim = 3;
 using FrameType = Frame::Inertial;
 
 // ============================================================================
-// 1. 資料結構與輔助函式
+// 1. Define photon state data
 // ============================================================================
 
 struct PhotonState {
@@ -61,7 +113,7 @@ void update_state(PhotonState& state, const PhotonState& base, double factor,
 }
 
 // ============================================================================
-// 2. 核心 RK4 時間積分器
+// 2. RK4 integrator
 // ============================================================================
 void evolve_photon_rk4(
     double start_time,
@@ -85,7 +137,7 @@ void evolve_photon_rk4(
     double t = start_time;
     PhotonState current_state = init_state;
 
-    // 設置為 false 時，完全關閉逐點印出以追求極致效能
+    // when set to false, printing is disabled for performance
     bool ENABLE_LOG = false;
 
     PhotonState k1_deriv, k2_deriv, k3_deriv, k4_deriv;
@@ -103,7 +155,8 @@ void evolve_photon_rk4(
     tnsr::ii<DataType, Dim, FrameType> extrinsic_curvature;
 
     // =====================================================================
-    // 取得初始狀態下的幾何與守恆量，作為計算相對誤差的基準
+    // obtain the geometric and conserved quantities for the initial state
+    // as the benchmark for calculating the relative error
     // =====================================================================
     get_geometry_at_x(init_state.x, &lapse, &deriv_lapse, &shift, &deriv_shift,
         &inv_spatial_metric, &deriv_spatial_metric, &extrinsic_curvature);
@@ -117,16 +170,16 @@ void evolve_photon_rk4(
             * init_state.pi[i] * init_state.pi[j];
         }
     }
-    // 這裡就是在計算 E = \alpha * E_{local} - \beta^i \pi_i
+    // compute E = \alpha * E_{local} - \beta^i \pi_i
     double initial_energy = lapse.get() * std::sqrt(init_pi_sq) - init_beta_pi;
     double initial_Lz
     = init_state.x[0] * init_state.pi[1] - init_state.x[1] * init_state.pi[0];
 
     if (ENABLE_LOG) {
         std::cout << "======================================\n";
-        std::cout << " 開始純 C++ 零測地線 RK4 軌跡積分演化 \n";
-        std::cout << " 基準初始能量 (E) : " << initial_energy << "\n";
-        std::cout << " 基準初始角動量 (Lz): " << initial_Lz << "\n";
+        std::cout << " integral evolution of the RK4 trajectory\n";
+        std::cout << " initial E: " << initial_energy << "\n";
+        std::cout << " initial Lz: " << initial_Lz << "\n";
         std::cout << "=====================================\n";
     }
 
@@ -134,12 +187,14 @@ void evolve_photon_rk4(
     std::cout.precision(6);
 
     // =====================================================================
-    // 預先計算 t=0 時的 P^0，並初始化相對誤差變數
+    // Compute p^0 at t=0 and initialize relative error variables
     // =====================================================================
     PhotonState dummy_deriv_init;
     gr::photon_geodesic_equation_with_constraint(
-        make_not_null(&dummy_deriv_init.x), make_not_null(&dummy_deriv_init.pi),
-        make_not_null(&current_p0), make_not_null(&current_dt_lnp0),
+        make_not_null(&dummy_deriv_init.x),
+        make_not_null(&dummy_deriv_init.pi),
+        make_not_null(&current_p0),
+        make_not_null(&current_dt_lnp0),
         current_state.x, current_state.pi,
         lapse, deriv_lapse, shift, deriv_shift,
         inv_spatial_metric, deriv_spatial_metric, extrinsic_curvature
@@ -147,21 +202,22 @@ void evolve_photon_rk4(
 
     double current_rel_err_energy = 0.0;
     double current_rel_err_Lz = 0.0;
-    double current_null_N = 0.0; // 【新增】獨立檢驗指標 Null Condition 的初始值
+    double current_null_N = 0.0;
 
     while (t < end_time) {
         if (t + dt > end_time) {
             dt = end_time - t;
         }
 
-        // ---------------------------------------------------------------------
+        // --------------------------------------------------------------------
         // Geometric safety check: compute the exact Kerr-Schild r coordinate
-        // ---------------------------------------------------------------------
+        // --------------------------------------------------------------------
         double x_coord = current_state.x[0];
         double y_coord = current_state.x[1];
         double z_coord = current_state.x[2];
 
-        double R_sq = x_coord * x_coord + y_coord * y_coord + z_coord * z_coord;
+        double R_sq = x_coord * x_coord
+                    + y_coord * y_coord + z_coord * z_coord;
         double a_sq = a * a;
 
         double intermediate_val = R_sq - a_sq;
@@ -174,19 +230,22 @@ void evolve_photon_rk4(
         // by a Eulerian observer (E_local = \alpha * p^0)
         double current_e_local = lapse.get() * current_p0.get();
 
-        // 將所有當下數據打包成一個 vector 記錄下來
+        // Append all current diagnostic
+        // and state metrics into the trajectory vector
         trajectory_data.push_back({
-            t,
-            current_state.x[0], current_state.x[1], current_state.x[2],
+            // Spacetime Trajectory
+            t, current_state.x[0], current_state.x[1], current_state.x[2],
+            // Phase Space & Observables
             current_state.pi[0], current_state.pi[1], current_state.pi[2],
             current_e_local, current_rel_err_energy, current_rel_err_Lz,
-            current_null_N, // 【新增】放入陣列記錄
-            current_r, lapse.get(), shift.get(0), shift.get(1), shift.get(2)
+            // Numerical Diagnostics & Constraints
+            current_null_N, current_r,
+            lapse.get(), shift.get(0), shift.get(1), shift.get(2)
         });
 
-        // 用 if 條件控制是否印出
+        // Control log output toggle using a conditional statement
         if (ENABLE_LOG) {
-        // 完整觀測數據每隔一定步數輸出
+            // Output full diagnostic data at synchronized intervals
             if (std::fmod(t + 1e-9, 0.05) < dt) {
                 std::cout << "Time: " << t
                         << " | Pos: (" << current_state.x[0] << ", "
@@ -206,7 +265,7 @@ void evolve_photon_rk4(
         // Horizon penetration interception mechanism
        if (current_r <= r_plus) {
             if (ENABLE_LOG) {
-                std::cout << " Photon has crossed the outer event horizon (r = "
+                std::cout << "Photon has crossed the outer event horizon (r = "
                         << current_r << " <= r+ = " << r_plus
                         << "), terminating integration.\n";
             }
@@ -283,14 +342,32 @@ void evolve_photon_rk4(
 
         t += dt;
 
-        // =====================================================================
-        // 數據最新同步區：重新評估當前位置的代數約束與幾何
-        // =====================================================================
+        // ====================================================================
+        // Re-evaluate algebraic constraints and local geometry
+        // at the current position.
+        // ====================================================================
         get_geometry_at_x(current_state.x, &lapse, &deriv_lapse
                         , &shift, &deriv_shift, &inv_spatial_metric
                         , &deriv_spatial_metric, &extrinsic_curvature);
 
-        // 重新評估測地線約束，確保 current_p0 的代數正確性
+        // ====================================================================
+        // Enforcing the Hamiltonian Null Constraint:
+        // In numerical relativity and ray-tracing physics,
+        // the four-momentum of a photon must strictly satisfy
+        //  the null condition (g_{\mu\nu} p^\mu p^\nu = 0).
+        // Since p^0 (\nu) is an algebraic constraint
+        // rather than an independently evolved dynamic variable,
+        // any numerical drift accumulated during the RK4
+        // integration step must be eliminated.
+        //
+        // By invoking the geodesic equation with constraint
+        // at the newly updated position,
+        // we re-solve the Hamiltonian formulation
+        // to obtain an algebraically
+        // exact p^0 based on the synchronized spacetime metric,
+        // ensuring rigorous
+        // physical fidelity before logging diagnostic errors.
+        // ====================================================================
         PhotonState dummy_deriv;
         gr::photon_geodesic_equation_with_constraint(
             make_not_null(&dummy_deriv.x), make_not_null(&dummy_deriv.pi),
@@ -320,29 +397,30 @@ void evolve_photon_rk4(
         double rel_err_Lz
                 = (true_Lz - initial_Lz) / (initial_Lz + 1e-20);
 
-        // ==========================================================
-        // 【新增】計算獨立的 Null Condition 殘差 N(t)
-        // 使用初始恆定能量 (initial_energy) 來構造純粹的檢驗指標
+        // ====================================================================
+        // Evaluate the independent Null Condition Residual N(t)
+        // Construct a pure invariant diagnostic metric
+        // using the invariant initial energy:
         // N(t) = pi_sq - (E_init + beta_pi)^2 / alpha^2
-        // ==========================================================
+        // ====================================================================
         current_null_N = pi_sq
         - std::pow(initial_energy + beta_pi, 2) / (lapse.get() * lapse.get());
 
-        // 更新變數，供下一步的 trajectory_data.push_back 記錄使用
+        // Update invariant states for the next iteration's trajectory storage
         current_rel_err_energy = rel_err_energy;
         current_rel_err_Lz = rel_err_Lz;
     }
 
     if (ENABLE_LOG) {
         std::cout << "===============================================\n";
-        std::cout << " 模擬完成！\n";
+        std::cout << " Simulation complete.\n";
         std::cout << "===============================================\n";
     }
 
 }
 
 // ============================================================================
-// 初始動量自動校正機制 (Null Condition Corrector)
+// 3. null condition corrector for initial momentum
 // ============================================================================
 void enforce_null_condition(PhotonState& state,
                             double target_energy,
@@ -352,7 +430,8 @@ void enforce_null_condition(PhotonState& state,
         gr::Tags::Shift<double, Dim, FrameType>,
         gr::Tags::InverseSpatialMetric<double, Dim, FrameType>>;
 
-    // 取得當前座標的幾何量
+    // Retrieve metric tensors and geometric variables
+    // at the current coordinates
     const auto init_vars = kerr_space.variables(state.x, 0.0, tags_list{});
     const auto& lapse = get<gr::Tags::Lapse<double>>(init_vars);
     const auto& shift = get<gr::Tags::Shift<double, Dim, FrameType>>(init_vars);
@@ -381,7 +460,7 @@ void enforce_null_condition(PhotonState& state,
 }
 
 // ============================================================================
-// 3D 網格
+// 4. 3D gird for spacetime background
 // ============================================================================
 void generate_3d_background_volume(const gr::Solutions::KerrSchild& kerr_space,
                 h5::H5File<h5::AccessType::ReadWrite>& h5_file) {
@@ -455,34 +534,36 @@ void generate_3d_background_volume(const gr::Solutions::KerrSchild& kerr_space,
               << std::endl;
 }
 
-// 輔助函數：精確計算赤道面上的臨界撞擊參數 (光子環靶心)
+// ============================================================================
+// 5. Compute the citical impact parameter for photon
+// ============================================================================
 double compute_b_crit(double M, double a, bool prograde) {
-    // Schwarzschild 極限 (a = 0)
+    // Schwarzschild limit (a = 0)
     if (std::abs(a) < 1e-5 * M) {
         return prograde ? 3.0 * std::sqrt(3.0) * M : -3.0 * std::sqrt(3.0) * M;
     }
-
-    // Kerr 幾何：計算順行/逆行光子球半徑 r_ph
+    // Kerr：compute prograde/retrograde photon sphere r_ph
     double sign = prograde ? -1.0 : 1.0;
     double arg = sign * std::abs(a) / M;
     double r_ph = 2.0 * M * (1.0 + std::cos((2.0 / 3.0) * std::acos(arg)));
 
-    // 帶入解析公式計算臨界撞擊參數 b_crit
+    // compute b_crit
     double a_sq = a * a;
+    // numerator
     double num = -std::pow(r_ph, 3)
                  + 3.0 * M * std::pow(r_ph, 2) - a_sq * (r_ph + M);
+    // denominator
     double den = a * (r_ph - M);
-
-    // 順行回傳正值 (y>0)，逆行回傳負值 (y<0)
+    // b_crit = num/den
+    // prograde (y>0), retrograde (y<0)
     return num / den;
 }
 
-
 // ============================================================================
-// 3. 主程式進入點
+// 6. ******* MAIN entry  *******
 // ============================================================================
-
-// 定義光子任務包 (用於兩階段處理暫存)
+// Define the photon task struct
+// (used for temporary in-memory storage during two-phase processing)
 struct PhotonTask {
     size_t id;
     std::string dataset_name;
@@ -492,11 +573,11 @@ struct PhotonTask {
 };
 
 int main(int argc, char** argv) {
-    // =========================================================================
-    // 1. 積分與黑洞參數設定
-    // =========================================================================
+    // ========================================================================
+    // 6.1. Integration and Black Hole Parameter Setup
+    // ========================================================================
     double t_start = 0.0;
-    double t_end   = 60.0;
+    double t_end   = 100.0;
     double dt      = 0.001;
 
     double black_hole_mass = 1.0;
@@ -514,16 +595,16 @@ int main(int argc, char** argv) {
                          spin_vector[2] * spin_vector[2]) * M;
     double r_plus = M + std::sqrt(M * M - a * a);
 
-    std::cout << "=========================================================\n";
-    std::cout << "黑洞物理特徵與視界參數:\n";
+    std::cout << "************************************\n";
+    std::cout << "  Black Hole Parameters:\n";
     std::cout << "  Mass (M)         : " << M << "\n";
     std::cout << "  Spin Param (a)   : " << a << "\n";
     std::cout << "  Event Horizon r+ : " << r_plus << "\n";
-    std::cout << "=========================================================\n";
+    std::cout << "************************************\n";
 
-    // =========================================================================
-    // 2. 核心功能總開關 (透過 Terminal 指令控制)
-    // =========================================================================
+    // ========================================================================
+    // 6.2. Core Functionality Switches
+    // ========================================================================
     bool RUN_BACKGROUND = true;
     bool RUN_PHOTONS    = true;
 
@@ -558,7 +639,7 @@ int main(int argc, char** argv) {
     const std::string h5_filename = "RunNullGeodesic_Multi.h5";
     h5::H5File<h5::AccessType::ReadWrite> h5_file(h5_filename);
 
-    // 儲存黑洞參數
+    // Save black hole parameters to HDF5
     std::cout << "Saving Black Hole parameters to HDF5..." << std::endl;
     std::vector<std::string> param_legend{"Mass", "Spin_a", "Horizon_r_plus"};
     auto& param_group
@@ -570,9 +651,9 @@ int main(int argc, char** argv) {
         generate_3d_background_volume(kerr_space, h5_file);
     }
 
-    // =========================================================================
-    // 4. 定義動態重力場幾何解的 Callback 閉包
-    // =========================================================================
+    // ========================================================================
+    // 6.3. Define the Callback Closure for Dynamic Spacetime Geometry
+    // ========================================================================
     auto get_geometry_callback = [&kerr_space](
         const tnsr::I<DataType, Dim, FrameType>& x,
         Scalar<DataType>* lapse_ptr,
@@ -609,37 +690,42 @@ get<kerr_solution::DerivSpatialMetric<DataType, FrameType>>(kerr_vars);
 get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
     };
 
-    // =========================================================================
-    // 5. 多光子演化 (兩階段處理架構)
-    // =========================================================================
+    // ========================================================================
+    // 6.4. Execute Ray-Tracing via a Two-Phase Computation and I/O Pipeline
+    // ========================================================================
     if (RUN_PHOTONS) {
         auto start_time = std::chrono::high_resolution_clock::now();
+
         double target_energy = 1.0;
+
         std::vector<std::string> legend{
             "Time", "X", "Y", "Z", "Pi_x", "Pi_y", "Pi_z",
             "E_local", "E RelErr", "Lz RelErr", "Null_N", "Kerr_r",
             "Lapse", "ShiftX", "ShiftY", "ShiftZ"
         };
 
-        // =====================================================================
-        // 模式切換開關 (升級為整數選擇)
-        // 0 -> 直角座標模式 (直線陣列平行發射 - 適應性網格加細 AMR)
-        // 1 -> 極座標模式 (同心圓平行發射牆)
-        // 2 -> 點光源模式 (模擬單一恆星，從一個點呈錐狀向黑洞發射)
-        // =====================================================================
+        // ====================================================================
+        // Emission Mode Configuration Switch
+        // 0 -> Cartesian Line Mode (Parallel ray array emission
+        // with adaptive refinement)
+        // 1 -> Concentric Polar Mode (Concentric circular emission
+        // grid / ray-tracing screen)
+        // 2 -> Point Source Mode (Simulates a single star emitting
+        // a conical photon beam)
+        // ====================================================================
 
+        // Allocate the global task registry for Phase 1 in-memory buffering
+        std::vector<PhotonTask> tasks;
         size_t photon_id = 1;
+        // Define the tracking mode configuration switch
         int emission_mode = 0;
-
-        // 共同的發射牆 X 座標定錨點 (適用於模式 0 與 1)
+        // Anchor point for the initial emission plane
+        // along the X-axis (Modes 0 & 1)
         double x_launch = 10.0;
 
-        // 【新增】宣告任務陣列，用於第一階段記憶體暫存
-        std::vector<PhotonTask> tasks;
-
-        // =====================================================================
-        // 【第一階段】純計算並暫存至記憶體
-        // =====================================================================
+        // ====================================================================
+        // [Phase 1] Pure Numerical Computation and In-Memory Staging
+        // ====================================================================
         std::cout << "===============================================\n";
         std::cout << "[Phase 1] In-memory computation...";
         if (emission_mode == 0) {
@@ -651,54 +737,58 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                 size_t num_photons;
             };
             double z_constant = 0.0;
-            // =====================================
-            // 動態計算靶心位置 (Shadow Boundaries)
-            // =====================================
-            double b_pro = compute_b_crit(M, a, true);  // 順行側靶心 (例如: +3.558M)
-            double b_ret = compute_b_crit(M, a, false); // 逆行側靶心 (例如: -6.488M)
-
+            // ================================================================
+            // Dynamically evaluate critical impact parameters
+            // (Shadow Boundaries)
+            // ================================================================
+            // Prograde shadow boundary target (e.g., for Kerr +3.558M)
+            double b_pro = compute_b_crit(M, a, true);
+            // Retrograde shadow boundary target (e.g.,for Kerr -6.488M)
+            double b_ret = compute_b_crit(M, a, false);
             std::cout << "  Evaluated Prograde Shadow Edge   (y > 0): "
                       << b_pro << " M\n";
             std::cout << "  Evaluated Retrograde Shadow Edge (y < 0): "
                       << b_ret << " M\n";
 
-            // =======================================
-            // 設定自適應網格的偏移量 (相對於靶心)
-            // =======================================
-            double w_ring    = 0.02 * M;  // 光子環極高解析度捕捉區 (靶心 ±0.02M)
-            double w_lens_in = 0.20 * M;  // 內部強透鏡區 (靶心 ±0.20M)
-            double w_lens_out= 1.00 * M;  // 外部弱透鏡區 (靶心 ±1.00M)
-            double y_max     = 10.0 * M;  // 總發射範圍邊界
+            // ================================================================
+            // Configure adaptive refinement offsets relative to the targets
+            // ================================================================
+            // Ultrahigh resolution photon ring capture zone (target \pm 0.02M)
+            double w_ring    = 0.02 * M;
+            // Inner strong gravitational lensing region (target \pm 0.20M)
+            double w_lens_in = 0.20 * M;
+            // Outer weak gravitational lensing region (target \pm 1.00M)
+            double w_lens_out= 1.00 * M;
+            // Outer boundary of the global emission screen
+            double y_max     = 10.0 * M;
 
-            // 陣列按照 y_start 從正到負的順序排列 (掃描線從上到下)
             std::vector<EmissionRegion> regions = {
                 // ----------------------------------------
-                // 上半部 (y > 0)：順行側 Prograde Side
+                // y > 0：Prograde Side
                 // ----------------------------------------
                 {"Direct (Outer) Prograde",
-                 y_max,              b_pro + w_lens_out, 2},
+                 y_max,              b_pro + w_lens_out, 10},
                 {"Lensed (Outer) Prograde",
-                 b_pro + w_lens_out, b_pro + w_ring,     5},
+                 b_pro + w_lens_out, b_pro + w_ring,     20},
                 {"Photon Ring Prograde",
-                 b_pro + w_ring,     b_pro - w_ring,     4},
+                 b_pro + w_ring,     b_pro - w_ring,     40},
                 {"Lensed (Inner) Prograde",
-                 b_pro - w_ring,     b_pro - w_lens_in,  5},
+                 b_pro - w_ring,     b_pro - w_lens_in,  20},
                 {"Direct (Inner) Prograde",
-                 b_pro - w_lens_in,  0.0,                3},
-
+                 b_pro - w_lens_in,  0.0,                10},
                 // -----------------------------------------
-                // 下半部 (y < 0)：逆行側 Retrograde Side
+                // y < 0：Retrograde Side
                 // -----------------------------------------
                 {"Direct (Inner) Retrograde",
-                    0.0,               b_ret + w_lens_in,  3},
+                0.0,               b_ret + w_lens_in,  10},
                 {"Lensed (Inner) Retrograde",
-                    b_ret + w_lens_in, b_ret + w_ring,     5},
+                b_ret + w_lens_in, b_ret + w_ring,     20},
                 {"Photon Ring Retrograde",
-                    b_ret + w_ring,    b_ret - w_ring,     4},
+                b_ret + w_ring,    b_ret - w_ring,     40},
                 {"Lensed (Outer) Retrograde",
-                    b_ret - w_ring,    b_ret - w_lens_out, 5},
+                b_ret - w_ring,    b_ret - w_lens_out, 20},
                 {"Direct (Outer) Retrograde",
-                    b_ret - w_lens_out, -y_max,            2}
+                b_ret - w_lens_out, -y_max,            10}
             };
             for (const auto& reg : regions) {
                 if (reg.num_photons == 0) continue;
@@ -723,7 +813,8 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                     enforce_null_condition(init_state,
                             target_energy, kerr_space);
 
-                    // 【修改】建立任務包並進行記憶體計算
+                    // Instantiate the photon task bundle
+                    // and execute in-memory integration
                     PhotonTask task;
                     task.id = photon_id;
                     task.dataset_name
@@ -733,8 +824,8 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                     evolve_photon_rk4(t_start, t_end, dt,
                             init_state, r_plus, a, get_geometry_callback,
                             task.trajectory_data);
-
-                    tasks.push_back(std::move(task)); // 存入記憶體陣列
+                    // Stage the completed task into the in-memory vector
+                    tasks.push_back(std::move(task));
                     photon_id++;
                 }
             }
@@ -747,20 +838,26 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                 double r_start;
                 double r_end;
                 size_t num_rings;
-                size_t pts_per_ring; // 允許不同半徑有不同密度的光子點數
+                // Allows varied photon angular densities
+                // across different radii
+                size_t pts_per_ring;
             };
 
-            // 定義徑向的自適應網格區間 (只需定義正向半徑，角度會自動掃描上下半部)
+            // Define radial adaptive mesh refinement (AMR) intervals
+            // (Only positive radii needed; polar angles will
+            // automatically scan the full 2D transverse plane)
             std::vector<RadialRegion> regions = {
-                // 這裡的 2.20 * M 是為了避開直接掉入視界內部的發射點
+                // Initial radius at 2.20 * M avoids positioning emission
+                // points directly inside the event horizon
                 {"Direct (Inner)",  2.20 * M,  5.02 * M,  5,  10},
                 {"Lensed (Inner)",  5.02 * M,  5.19 * M,  5, 10},
 
-                {"Photon Ring",     5.19 * M,  5.23 * M,  5, 10}, // 針對光子環極度加密
+                // Heavily clustered resolution for photon ring
+                // fine-structure capture
+                {"Photon Ring",     5.19 * M,  5.23 * M,  5, 10},
 
                 // {"Lensed (Outer)",  5.23 * M,  6.17 * M,  10, 10},
-
-                // for BH shadow
+                // Configured for black hole shadow profiling
                 {"Lensed (Outer)",  5.35 * M,  5.36 * M,  5, 20},
 
                 {"Direct (Outer)",  6.17 * M, 10.00 * M,  5,  10}
@@ -771,7 +868,8 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                 double dr = (reg.r_end - reg.r_start) / reg.num_rings;
 
                 for (size_t r_idx = 0; r_idx < reg.num_rings; ++r_idx) {
-                    // 取區間的中心點作為當前所在半徑
+                    // Use the cell-center of the current radial bin
+                    // as the emission radius
                     double current_r = reg.r_start + (r_idx + 0.5) * dr;
 
                     for (size_t p_idx = 0; p_idx < reg.pts_per_ring; ++p_idx) {
@@ -780,11 +878,12 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                         PhotonState init_state;
                         init_state.x[0] = x_launch;
                         init_state.x[1]
-                                = current_r * std::cos(theta); // y_coord
+                                = current_r * std::cos(theta); // y_coordinate
                         init_state.x[2]
-                                = current_r * std::sin(theta); // z_coord
+                                = current_r * std::sin(theta); // z_coordinate
 
-                        // 初始動量垂直射向黑洞
+                        // Set initial momentum directed
+                        // orthogonally toward the black hole
                         init_state.pi[0] = -1.0000;
                         init_state.pi[1] = 0.0000;
                         init_state.pi[2] = 0.0000;
@@ -792,7 +891,8 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                         enforce_null_condition(init_state,
                                      target_energy, kerr_space);
 
-                        // 【修改】建立任務包並進行記憶體計算
+                        // Instantiate the photon task bundle
+                        // and execute in-memory integration
                         PhotonTask task;
                         task.id = photon_id;
                         task.dataset_name
@@ -802,8 +902,8 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                         evolve_photon_rk4(t_start, t_end, dt,
                                 init_state, r_plus, a, get_geometry_callback,
                                 task.trajectory_data);
-
-                        tasks.push_back(std::move(task)); // 存入記憶體陣列
+                        // Stage the completed task into the in-memory vector
+                        tasks.push_back(std::move(task));
                         photon_id++;
                     }
                 }
@@ -813,45 +913,58 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
         else if (emission_mode == 2) {
             std::cout << "\nStarting Point Source (Star) photon tracking...\n";
 
-            // 點光源（恆星）的空間座標
+            // Spatial coordinates of the point source (stellar emitter)
             double x_star = 10.0;
             double y_star = 0.0 * M;
             double z_star = 0.0 * M;
 
-            // 光錐發射參數
-            // 恆星向四面八方發光，但我們只模擬朝向黑洞發射的「一個圓錐角」範圍內的光子
-            size_t num_cone_rings = 5;         // 錐體展開的圈數
-            size_t pts_per_ring = 10;           // 每一圈的放射光束數量
-            // 設定你想要的度數 (人類直覺)
+            // Photon emission cone parameters
+            // While a star emits isotropically,
+            // we restrict the ray-tracing simulation to
+            // a specific solid angular cone
+            // targeted directly toward the black hole.
+            // Number of concentric angular sampling rings within the cone
+            size_t num_cone_rings = 5;
+            // Number of emitted ray beams per angular ring
+            size_t pts_per_ring = 10;
+            // Set the desired half-opening angle in degrees
             double cone_angle_degrees = 120.0;
-            // 讓 C++ 自動換算成弧度 (給電腦計算用)
+            // Convert the configuration angle into radians
+            // for mathematical runtime evaluation
             double max_cone_angle = cone_angle_degrees * (M_PI / 180.0);
             double d_angle = max_cone_angle / num_cone_rings;
 
             for (size_t r_idx = 1; r_idx <= num_cone_rings; ++r_idx) {
-                double current_theta = r_idx * d_angle; // 偏離 -X 軸的角度
+                // Polar deviation angle measured relative to the -X axis
+                double current_theta = r_idx * d_angle;
 
                 for (size_t p_idx = 0; p_idx < pts_per_ring; ++p_idx) {
-                    // 圓周方向的方位角
+                    // Azimuthal angle around the
+                    // circular cross-section of the cone
                     double phi = 2.0 * M_PI * p_idx / pts_per_ring;
 
                     PhotonState init_state;
-                    // 所有光子都從恆星座標 (x_star, y_star, z_star) 誕生
+                    // Initialize all photons at
+                    // the stellar coordinates (x_star, y_star, z_star)
                     init_state.x[0] = x_star;
                     init_state.x[1] = y_star;
                     init_state.x[2] = z_star;
 
-                    // 動量呈圓錐狀散開 (主要朝向 -X 方向)
-                    // 球座標轉換至動量空間
+                    // Distribute momentum vectors in a conical geometry
+                    // primarily targeted toward the -X direction
+                    // Map spherical coordinate angles
+                    // into the momentum phase space
                     init_state.pi[0] = -std::cos(current_theta);
                     init_state.pi[1] = std::sin(current_theta) * std::cos(phi);
                     init_state.pi[2] = std::sin(current_theta) * std::sin(phi);
 
-                    // 校正長度使其符合 null condition
+                    // Correct initial momentum magnitude
+                    // to strictly satisfy the null condition
                     enforce_null_condition(init_state,
                                      target_energy, kerr_space);
 
-                    // 【修改】建立任務包並進行記憶體計算
+                    // Instantiate the photon task bundle
+                    // and execute in-memory integration
                     PhotonTask task;
                     task.id = photon_id;
                     task.dataset_name
@@ -861,22 +974,23 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                     evolve_photon_rk4(t_start, t_end, dt,
                             init_state, r_plus, a, get_geometry_callback,
                             task.trajectory_data);
-
-                    tasks.push_back(std::move(task)); // 存入記憶體陣列
+                    // Stage the completed task into the in-memory vector
+                    tasks.push_back(std::move(task));
                     photon_id++;
                 }
             }
         }
 
-        // 記錄第一階段 (純計算) 結束的時間，並計算耗時
+        // Record the timestamp at the end of Phase 1 (pure computation)
+        // and calculate elapsed time
         auto end_phase1_time = std::chrono::high_resolution_clock::now();
         std::chrono::duration<double> elapsed_phase1
                     = end_phase1_time - start_time;
-        std::cout << ">> Phase 1 (純計算) 耗時: "
-                  << elapsed_phase1.count() << " 秒\n\n";
+        std::cout << ">> Phase 1 (Computation) took:: "
+                  << elapsed_phase1.count() << " seconds\n\n";
 
         // =====================================================================
-        // 【第二階段】循序集中寫入硬碟
+        // [Phase 2] Sequential HDF5 Serialization and Disk I/O Staging
         // =====================================================================
         std::cout << "Phase 2: Writing trajectories to HDF5...\n";
 
@@ -887,31 +1001,33 @@ get<gr::Tags::ExtrinsicCurvature<DataType, Dim, FrameType>>(kerr_vars);
                 dat_group.append(data_point);
             }
             h5_file.close_current_object();
-            // 在此處可選擇性地保留印出進度，因為已經脫離了計算熱區
-            // std::cout << "  -> Saved " << task.dataset_name << "\n";
         }
 
-        std::cout << ">> 所有 " << tasks.size() << " 條光子測地線資料寫入完畢！\n";
+        std::cout << ">> Successfully wrote all "
+                  << tasks.size()
+                << " photon geodesic trajectories to file.\n";
 
-
-        // 記錄第二階段 (寫入) 結束的時間，並分別計算 I/O 與總耗時
+        // Record the timestamp at the end of Phase 2 (write)
+        // and evaluate discrete I/O and total elapsed time
         auto end_phase2_time = std::chrono::high_resolution_clock::now();
 
-        // Phase 2 耗時 = 結束時間 - 第一階段完成的時間
+        // Phase 2 execution time
+        // = End timestamp - Phase 1 completion timestamp
         std::chrono::duration<double> elapsed_phase2
                         = end_phase2_time - end_phase1_time;
 
-        // 總耗時 = 結束時間 - 最一開始的時間
+        // Total operational execution time
+        // = End timestamp - Initial baseline start timestamp
         std::chrono::duration<double> elapsed_total
                         = end_phase2_time - start_time;
 
         std::cout << "===============================================\n";
-        std::cout << ">> Phase 1 (純計算) 耗時: "
-                  << elapsed_phase1.count() << " 秒\n";
-        std::cout << ">> Phase 2 (HDF5 寫入) 耗時: "
-                  << elapsed_phase2.count() << " 秒\n";
-        std::cout << ">> 循序執行 (兩階段處理) 總耗時: "
-                  << elapsed_total.count() << " 秒\n";
+        std::cout << ">> Phase 1 (Computation) time: "
+                  << elapsed_phase1.count() << " seconds\n";
+        std::cout << ">> Phase 2 (HDF5 I/O) time: "
+                  << elapsed_phase2.count() << " seconds\n";
+        std::cout << ">> Total execution time (Sequential): "
+                  << elapsed_total.count() << " seconds\n";
         std::cout << "===============================================\n";
 
     }
